@@ -40,11 +40,21 @@ struct Docref
    void *url;
 };
 
+/* Non-Document waiter: defer via frame FRMF_CHANGEDCHILD (no sync Relayout). */
+struct Extref
+{  NODE(Extref);
+   void *frame;
+   void *copy;
+   void *url;
+};
+
 static LIST(Docref) docrefs;
+static LIST(Extref) extrefs;
 
 /* Signal all waiting documents */
 static void Signaldocs(struct Docext *dox)
 {  struct Docref *dr,*drnext;
+   struct Extref *er,*ernext;
    void *url,*durl;
    durl=(void *)Agetattr(dox->url,AOURL_Finalurlptr);
 /*
@@ -68,6 +78,24 @@ printf("       ref url %08x=%s\n"
          FREE(dr);
       }
    }
+   for(er=extrefs.first;er->next;er=ernext)
+   {  ernext=er->next;
+      url=(void *)Agetattr(er->url,AOURL_Finalurlptr);
+      if(url==durl)
+      {  REMOVE(er);
+         /* Mark the frame dirty, then schedule Doupdateframes.  Unlike classic
+          * Document (AODOC_Docextready → sync Relayout), Go must re-enter
+          * Layoutgo so Cssgated can release the first-paint hold.  Frame
+          * AOBJ_Changedchild alone never sets updateframes — without
+          * Changedlayout the page stayed blank until the 20s CSS timer
+          * (amiga-news.de: CSS EOF then ~17s idle before quit). */
+         if(er->frame && er->copy)
+         {  Asetattrs(er->frame,AOBJ_Changedchild,er->copy,TAG_END);
+            Changedlayout();
+         }
+         FREE(er);
+      }
+   }
 }
 
 static void Addwaitingdoc(struct Document *doc,void *url)
@@ -79,6 +107,20 @@ static void Addwaitingdoc(struct Document *doc,void *url)
    }
 }
 
+static void Addextwaiter(void *frame,void *copy,void *url)
+{  struct Extref *er;
+   if(!frame || !copy || !url) return;
+   for(er=extrefs.first;er->next;er=er->next)
+   {  if(er->copy==copy && er->url==url) return;
+   }
+   if(er=ALLOCSTRUCT(Extref,1,0))
+   {  er->frame=frame;
+      er->copy=copy;
+      er->url=url;
+      ADDTAIL(&extrefs,er);
+   }
+}
+
 void Remwaitingdoc(struct Document *doc)
 {  struct Docref *dr,*drnext;
    for(dr=docrefs.first;dr->next;dr=drnext)
@@ -86,6 +128,18 @@ void Remwaitingdoc(struct Document *doc)
       if(dr->doc==doc)
       {  REMOVE(dr);
          FREE(dr);
+      }
+   }
+}
+
+void Remextwaiter(void *copy)
+{  struct Extref *er,*ernext;
+   if(!copy) return;
+   for(er=extrefs.first;er->next;er=ernext)
+   {  ernext=er->next;
+      if(er->copy==copy)
+      {  REMOVE(er);
+         FREE(er);
       }
    }
 }
@@ -134,8 +188,9 @@ static long Srcupdatedocext(struct Docext *dox,struct Amsrcupdate *ams)
    BOOL notmodified=FALSE;
    while(tag=NextTagItem(&tstate))
    {  switch(tag->ti_Tag)
-      {  case AOURL_Contentlength:
-            Expandbuffer(&dox->buf,tag->ti_Data-dox->buf.length);
+      {           case AOURL_Contentlength:
+            if(tag->ti_Data>(ULONG)dox->buf.length)
+               Expandbuffer(&dox->buf,tag->ti_Data-dox->buf.length);
             break;
          case AOURL_Data:
             data=(UBYTE *)tag->ti_Data;
@@ -152,11 +207,12 @@ static long Srcupdatedocext(struct Docext *dox,struct Amsrcupdate *ams)
          case AOURL_Reload:
             Freebuffer(&dox->buf);
             /* Clear both EOF and ERROR flags on reload to allow retry */
-            dox->flags&=~(DOXF_EOF|DOXF_ERROR|DOXF_LOADING|DOXF_RETRY);
+            dox->flags&=~(DOXF_EOF|DOXF_ERROR|DOXF_LOADING|DOXF_RETRY|DOXF_DROPPED);
             break;
          case AOURL_Eof:
             if(tag->ti_Data)
-            {  dox->flags|=DOXF_EOF;
+            {  if(!(dox->flags&DOXF_DROPPED))
+                  dox->flags|=DOXF_EOF;
                dox->flags&=~DOXF_LOADING;  /* Load completed successfully */
                dox->flags&=~DOXF_RETRY;     /* Clear RETRY flag on successful completion */
                /* If ERROR was set earlier but we now have valid data, clear ERROR flag.
@@ -193,12 +249,13 @@ static long Srcupdatedocext(struct Docext *dox,struct Amsrcupdate *ams)
             break;
       }
    }
-   if(data)
+   if(data && !(dox->flags&DOXF_DROPPED))
    {  Addtobuffer(&dox->buf,data,length);
       Asetattrs(dox->source,AOSRC_Memory,dox->buf.size,TAG_END);
    }
    if(eof)
-   {  Addtobuffer(&dox->buf,"",1);
+   {  if(!(dox->flags&DOXF_DROPPED))
+         Addtobuffer(&dox->buf,"",1);
       if(httpdebug)
       {  void *urlstr;
          urlstr=(void *)Agetattr(dox->url,AOURL_Url);
@@ -232,6 +289,10 @@ static long Srcupdatedocext(struct Docext *dox,struct Amsrcupdate *ams)
             if(dox->flags&DOXF_ERROR) dox->flags&=~DOXF_ERROR;  /* Clear error for retry */
             Signaldocs(dox);
          }
+      }
+      else if((dox->flags&DOXF_DROPPED))
+      {  /* Intentionally discarded huge body — signal waiters once, no retry. */
+         Signaldocs(dox);
       }
       else if(!dox->buf.buffer || dox->buf.length <= 1)
       {  /* Buffer is invalid (not a 304 case) - set RETRY flag to indicate retry needed.
@@ -275,7 +336,9 @@ static void Disposedocext(struct Docext *dox)
 
 static void Deinstalldocext(void)
 {  struct Docref *p;
+   struct Extref *e;
    while(p=REMHEAD(&docrefs)) FREE(p);
+   while(e=REMHEAD(&extrefs)) FREE(e);
 }
 
 static long Dispatch(struct Docext *dox,struct Amessage *amsg)
@@ -311,15 +374,44 @@ static long Dispatch(struct Docext *dox,struct Amessage *amsg)
 BOOL Installdocext(void)
 {  NEWLIST(&docexts);
    NEWLIST(&docrefs);
+   NEWLIST(&extrefs);
    if(!Amethod(NULL,AOM_INSTALL,AOTP_DOCEXT,Dispatch)) return FALSE;
    return TRUE;
+}
+
+/* Path-only suffix match (ignore ?query / #fragment) for fetch priority. */
+static BOOL Docexturlsuffixci(UBYTE *u,UBYTE *suf)
+{  long end;
+   long ls;
+   if(!u || !suf) return FALSE;
+   end=0;
+   while(u[end] && u[end]!='?' && u[end]!='#') end++;
+   ls=(long)strlen((char *)suf);
+   if(end<ls) return FALSE;
+   return BOOLVAL(STRNIEQUAL(u+end-ls,suf,ls));
+}
+
+/* OR AUMLF_CSS / AUMLF_SCRIPT so fetch.c can prioritise the netqueue. */
+static ULONG Docextprioflags(UBYTE *urlstr)
+{  if(!urlstr) return 0UL;
+   if(Docexturlsuffixci(urlstr,(UBYTE *)".css")
+   || Docexturlsuffixci(urlstr,(UBYTE *)".woff2")
+   || Docexturlsuffixci(urlstr,(UBYTE *)".woff")
+   || Docexturlsuffixci(urlstr,(UBYTE *)".ttf")
+   || Docexturlsuffixci(urlstr,(UBYTE *)".otf")
+   || Docexturlsuffixci(urlstr,(UBYTE *)".eot"))
+      return AUMLF_CSS;
+   if(Docexturlsuffixci(urlstr,(UBYTE *)".js")
+   || Docexturlsuffixci(urlstr,(UBYTE *)".mjs"))
+      return AUMLF_SCRIPT;
+   return 0UL;
 }
 
 /* Return the source for this document extension. If NULL return, a
  * load for that file was started and the document was added to the
  * wait list.
  * If (UBYTE *)~0 return, the extension is in error. */
-UBYTE *Finddocext(struct Document *doc,void *url,BOOL reload)
+UBYTE *Finddocextprio(struct Document *doc,void *url,BOOL reload,ULONG prioflags)
 {  struct Docext *dox;
    struct Docext *found_dox=NULL;
    ULONG loadflags=AUMLF_DOCEXT;
@@ -330,6 +422,8 @@ UBYTE *Finddocext(struct Document *doc,void *url,BOOL reload)
    void *loadframe;
    extern BOOL httpdebug;
    urlstr = (UBYTE *)Agetattr(url,AOURL_Url);
+   loadflags|=Docextprioflags(urlstr);
+   loadflags|=prioflags;
    if(httpdebug)
    {  AwebLog("fetch", "Finddocext: URL=%s, reload=%d", urlstr ? (char *)urlstr : "NULL", reload ? 1 : 0);
    }
@@ -379,6 +473,9 @@ UBYTE *Finddocext(struct Document *doc,void *url,BOOL reload)
                }
                return dox->buf.buffer;
             }
+            /* Body was freed after an intentional skip (huge CSS) — stay quiet. */
+            if(dox->flags&DOXF_DROPPED)
+               return NULL;
             /* If EOF is set but buffer is invalid (empty or just null terminator), the previous
              * load completed but failed. Clear EOF, set RETRY flag, and return NULL.
              * The RETRY flag prevents immediate retry from callbacks, but allows retry from
@@ -498,5 +595,155 @@ UBYTE *Finddocext(struct Document *doc,void *url,BOOL reload)
    }
    Auload(url, loadflags, refererurl, NULL, loadframe);
    return NULL;
+}
+
+UBYTE *Finddocext(struct Document *doc,void *url,BOOL reload)
+{  return Finddocextprio(doc,url,reload,0UL);
+}
+
+/* Return the completed DOCEXT buffer for url, or NULL if not ready yet.
+ * Safe for Go/gocopy callers that have no classic Document wait-list entry. */
+UBYTE *Peekdocext(void *url)
+{  return Peekdocextlen(url,NULL);
+}
+
+UBYTE *Peekdocextlen(void *url,ULONG *out_len)
+{  struct Docext *dox;
+   void *furl;
+   void *durl;
+   ULONG len;
+
+   if(out_len) *out_len=0;
+   if(!url) return NULL;
+   furl=(void *)Agetattr(url,AOURL_Finalurlptr);
+   for(dox=docexts.first;dox->next;dox=dox->next)
+   {  durl=(void *)Agetattr(dox->url,AOURL_Finalurlptr);
+      if(durl==furl)
+      {  if((dox->flags&DOXF_EOF) && !(dox->flags&DOXF_ERROR)
+            && dox->buf.buffer && dox->buf.length>1)
+         {  len=(ULONG)dox->buf.length;
+            /* Drop a trailing NUL so CSS parsers see text bytes only. */
+            if(len>0 && dox->buf.buffer[len-1]=='\0') len--;
+            if(out_len) *out_len=len;
+            return dox->buf.buffer;
+         }
+         return NULL;
+      }
+   }
+   return NULL;
+}
+
+/* Where a DOCEXT fetch stands, for callers that hold back drawing until their
+ * stylesheets settle.  A fetch that ended without usable data (error, empty
+ * body, 304 with nothing cached) counts as failed: the RETRY it leaves
+ * behind only restarts when somebody asks for the url again. */
+long Statedocext(void *url)
+{  struct Docext *dox;
+   void *furl;
+   void *durl;
+
+   if(!url) return DOCEXT_FAILED;
+   furl=(void *)Agetattr(url,AOURL_Finalurlptr);
+   for(dox=docexts.first;dox->next;dox=dox->next)
+   {  durl=(void *)Agetattr(dox->url,AOURL_Finalurlptr);
+      if(durl==furl)
+      {  if(dox->flags&DOXF_DROPPED)
+            return DOCEXT_FAILED;
+         if((dox->flags&DOXF_EOF) && !(dox->flags&DOXF_ERROR)
+            && dox->buf.buffer && dox->buf.length>1)
+            return DOCEXT_READY;
+         if(dox->flags&DOXF_ERROR)
+            return DOCEXT_FAILED;
+         if((dox->flags&DOXF_RETRY) && !(dox->flags&DOXF_LOADING))
+            return DOCEXT_FAILED;
+         return DOCEXT_PENDING;
+      }
+   }
+   /* No Docext node yet (Assurendocext → Auload has not delivered a driver).
+    * Still PENDING: the fetch is queued/in flight.  Callers that have not
+    * called Assurendocext must not poll Statedocext for hold decisions —
+    * use the Gocss.started flag instead. */
+   return DOCEXT_PENDING;
+}
+
+/* Free a finished DOCEXT body after the bytes have been parsed into the
+ * stylesheet tree.  DOXF_DROPPED marks the empty EOF so Statedocext does
+ * not look PENDING; Assurendocext clears it and reloads for the next page. */
+void Releasedocextbuf(void *url)
+{  struct Docext *dox;
+   void *furl;
+   void *durl;
+
+   if(!url) return;
+   furl=(void *)Agetattr(url,AOURL_Finalurlptr);
+   for(dox=docexts.first;dox->next;dox=dox->next)
+   {  durl=(void *)Agetattr(dox->url,AOURL_Finalurlptr);
+      if(durl==furl)
+      {  if(dox->buf.buffer) Freebuffer(&dox->buf);
+         dox->flags|=DOXF_DROPPED|DOXF_EOF;
+         dox->flags&=~(DOXF_LOADING|DOXF_RETRY|DOXF_ERROR);
+         return;
+      }
+   }
+}
+
+/* Kick off (or reuse) a DOCEXT fetch; frame+copy get a deferred Changedchild. */
+void Assurendocext(void *url,void *referer,void *frame,void *copy)
+{  struct Docext *dox;
+   void *furl;
+   void *durl;
+   BOOL ready;
+
+   if(!url) return;
+   ready=FALSE;
+   furl=(void *)Agetattr(url,AOURL_Finalurlptr);
+   for(dox=docexts.first;dox->next;dox=dox->next)
+   {  durl=(void *)Agetattr(dox->url,AOURL_Finalurlptr);
+      if(durl==furl)
+      {  /* Releasedocextbuf after a prior page applied this sheet.  Must
+          * reload for the next document — otherwise Bootstrap (etc.) stays
+          * DROPPED, gocopy marks the slot started with no bytes, and the
+          * CSS hold times out unstyled (developer.amigaos3.net /forum). */
+         if(dox->flags&DOXF_DROPPED)
+         {  /* Force a fresh DOCEXT fetch (disk cache ok).  Plain Auload
+             * after DROPPED often left LOADING with no Startdriver because
+             * the prior dsource/fetch state short-circuited Column 8. */
+            dox->flags&=~(DOXF_DROPPED|DOXF_EOF|DOXF_ERROR|DOXF_RETRY);
+            if(dox->buf.buffer) Freebuffer(&dox->buf);
+            dox->flags|=DOXF_LOADING;
+            Addextwaiter(frame,copy,url);
+            Auload(url,
+               AUMLF_DOCEXT|AUMLF_CSS|AUMLF_RELOAD|
+               Docextprioflags((UBYTE *)Agetattr(url,AOURL_Url)),
+               referer,NULL,frame);
+            AwebLog("fetch","Assurendocext: re-fetch after DROPPED url=%s",
+               (char *)Agetattr(url,AOURL_Url));
+            return;
+         }
+         if((dox->flags&DOXF_EOF) && dox->buf.buffer && dox->buf.length>1
+            && !(dox->flags&DOXF_ERROR))
+         {  ready=TRUE;
+            break;
+         }
+         if(dox->flags&DOXF_LOADING)
+         {  Addextwaiter(frame,copy,url);
+            return;
+         }
+         dox->flags|=DOXF_LOADING;
+         break;
+      }
+   }
+   if(ready)
+   {  /* Caller polls Peekdocext; avoid re-entrant notify during layout. */
+      return;
+   }
+   Addextwaiter(frame,copy,url);
+   /* Always RELOAD when bytes are missing.  A plain Auload after a prior
+    * page's DOCEXT often sees a stale fetch/dsource and starts nothing
+    * (LOADING forever, no Startdriver) — /forum then paints unstyled. */
+   Auload(url,
+      AUMLF_DOCEXT|AUMLF_CSS|AUMLF_RELOAD|
+      Docextprioflags((UBYTE *)Agetattr(url,AOURL_Url)),
+      referer,NULL,frame);
 }
 

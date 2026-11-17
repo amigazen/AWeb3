@@ -203,7 +203,6 @@ static void Makealphamask(struct Imgprocess *imp,void *dto)
    ULONG x,y;
    ULONG y0;
    ULONG maskbytesperrow;
-   ULONG flags;
    ULONG chunkrows;
    ULONG thisrows;
    BOOL ok;
@@ -211,9 +210,9 @@ static void Makealphamask(struct Imgprocess *imp,void *dto)
    /* Get bitmap dimensions */
    width=imp->width;
    height=imp->height;
-   maskbytesperrow=GetBitMapAttr(imp->bitmap,BMA_WIDTH)/8;
-   flags=GetBitMapAttr(imp->bitmap,BMA_FLAGS);
-   if(flags&BMF_INTERLEAVED) maskbytesperrow/=GetBitMapAttr(imp->bitmap,BMA_DEPTH);
+   /* BltMaskBitMapRastPort mask = AllocRaster()-style plane: RASSIZE of the
+    * pixel width, never divided by depth for interleaved BitMaps. */
+   maskbytesperrow=RASSIZE(GetBitMapAttr(imp->bitmap,BMA_WIDTH),1);
    
    /* Allocate small buffer for RGBA pixel data (streaming) */
    rowstride=width*4;  /* 4 bytes per pixel (RGBA or ARGB) */
@@ -1421,8 +1420,10 @@ static long Setimgsource(struct Imgsource *ims,struct Amset *ams)
                imagetask.screen=NULL;
                ReleaseSemaphore(&imagetask.screensema);
                if(ims->task)
-               {  Adisposeobject(ims->task);
-                  ims->task=NULL;
+               {  /* Async stop only — sync StoptaskWait nested inside
+                   * Screenvalid/Closewindow Broadcastsafe crashes on exit. */
+                  Asetattrs(ims->task,AOTSK_Async,TRUE,AOTSK_Stop,TRUE,TAG_END);
+                  ims->task=NULL; /* Atask stays on tasks list until Deinstall */
                }
                Disposedto(ims);
                Anotifyset(ims->source,AOIMP_Srcupdate,TRUE,TAG_END);

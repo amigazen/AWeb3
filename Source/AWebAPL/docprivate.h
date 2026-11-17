@@ -63,6 +63,7 @@ struct Docext
 #define DOXF_ERROR      0x0002   /* Extension was in error */
 #define DOXF_LOADING    0x0004   /* Load is currently in progress */
 #define DOXF_RETRY      0x0008   /* Retry needed - load completed with invalid buffer */
+#define DOXF_DROPPED    0x0010   /* Body freed after parse (or discard); do not refetch */
 
 #define DIV_ANCESTOR_STACK_MAX 64
 
@@ -349,6 +350,8 @@ extern void Exitdocjs(void);
 /* from docext.c: */
 
 extern UBYTE *Finddocext(struct Document *doc,void *url,BOOL reload);
+/* Like Finddocext but ORs prioflags (AUMLF_CSS / AUMLF_SCRIPT) into the load. */
+extern UBYTE *Finddocextprio(struct Document *doc,void *url,BOOL reload,ULONG prioflags);
 extern void Remwaitingdoc(struct Document *doc);
 
 /* from docsource.c: */

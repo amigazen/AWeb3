@@ -22,15 +22,15 @@
 
 static UBYTE *versionstring=
 #ifdef LOCALONLY
-   "$VER: AWebView " AWEBVERSION RELEASECLASS " " __AMIGADATE__;
+   "$VER: AWebGoView " AWEBVERSION RELEASECLASS " " __AMIGADATE__;
 #else
-   "$VER: AWeb " AWEBVERSION RELEASECLASS " " __AMIGADATE__;
+   "$VER: AWebGo " AWEBVERSION RELEASECLASS " " __AMIGADATE__;
 #endif
 static UBYTE *internalstring=
 #ifdef LOCALONLY
-   "AWebView " BETARELEASE;
+   "AWebGoView " BETARELEASE;
 #else
-   "AWeb " BETARELEASE;
+   "AWebGo " BETARELEASE;
 #endif
 
 UBYTE *aboutversion;

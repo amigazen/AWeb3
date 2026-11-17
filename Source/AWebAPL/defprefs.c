@@ -35,8 +35,7 @@
 #include <proto/colorwheel.h>
 
 #ifdef AWEB4
-/* AWeb4 links the real closer from bulletfont.o. */
-extern void AwebCloseBrowserFont(struct TextFont *tf);
+#include "bulletfont.h"  /* AwebCloseBrowserFont — bulletfont.o or awebcfg stub */
 #endif
 
 #define CATCOMP_NUMBERS
@@ -50,7 +49,9 @@ extern void AwebCloseBrowserFont(struct TextFont *tf);
 #define DEFMAXCONNECT   2
 #else
 #define NDTRUE          TRUE
-#define DEFMAXCONNECT   8
+/* Global pool (not per-host).  12 leaves room for HTML+CSS while images
+ * share the rest; fetch.c also reserves slots so images cannot fill all. */
+#define DEFMAXCONNECT   12
 #endif
 
 struct Prefs defprefs=
@@ -110,7 +111,7 @@ struct Prefs defprefs=
       TRUE,                                  /* do colours */
       TRUE,                                  /* do bg sound */
       5,                                     /* blink rate */
-      DOJS_11,                               /* do javascript */
+      DOJS_QUICKJS,                          /* JS engine: Off/AWebJS/QuickJS */
       TRUE,                                  /* do frames */
       TRUE,                                  /* incremental table display */
       FALSE,                                 /* nominal frame height */
@@ -185,7 +186,7 @@ struct Prefs defprefs=
    {  /* network prefs */
       LOADIMG_ALL,                           /* load images */
       DEFMAXCONNECT,                         /* max connections */
-      8,                                     /* max disk read */
+      12,                                    /* max disk read */
 #ifdef NETDEMO
       "file:///AWeb:docs/full.html#full",
 #elif defined(LOCALONLY)
@@ -195,6 +196,8 @@ struct Prefs defprefs=
 #endif
       "index.html",                          /* local index */
       "http://www.boingsearch.com/?q=%s",   /* search url */
+      /* Empty spoof ID → built-in AWebGo User-Agent from http.c
+       * (Mozilla/5.0 + AWebGo/version + OS; no Chrome/WebKit tokens). */
       "",                                    /* spoof ID */
       FALSE,                                 /* ignore mime */
       TRUE,                                  /* start home page */
@@ -1709,7 +1712,7 @@ BOOL Initdefprefs(void)
 
 
 #ifndef LOCALONLY
-   if(!Adduserbutton(&defprefs.gui.buttons,"AWeb",
+   if(!Adduserbutton(&defprefs.gui.buttons,"AWebGo",
       "OPEN http://amigazen.com/aweb/")) return FALSE;
    if(!Adduserbutton(&defprefs.gui.buttons,"Amiga.com",
       "OPEN https://www.amiga.com/")) return FALSE;

@@ -333,13 +333,22 @@ static BOOL Changedcopy(struct Copy *cop)
 {  long oldw;
    long oldh;
    BOOL needlayout;
+   BOOL go_parent;
 
    needlayout=FALSE;
+   go_parent=FALSE;
    oldw=cop->aow;
    oldh=cop->aoh;
+   /* AOTP_GOCOPY paints via Paintgo/Syncimgsizes — local Arender alone
+    * never runs Pollsubres, so decoded headers stayed invisible when the
+    * layout box size matched AOCPY_Width from the last Paintgo pass. */
+   if(cop->parent &&
+      ((struct Aobject *)cop->parent)->objecttype==AOTP_GOCOPY)
+   {  go_parent=TRUE;
+   }
    if(cop->flags&CPYF_EMBEDDED)
    {  Ameasure(cop,1,1,0,0,cop->text,NULL);
-      if(cop->aow==oldw && cop->aoh==oldh)
+      if(cop->aow==oldw && cop->aoh==oldh && !go_parent)
       {  if(cop->driver)
          {  cop->driver->aox=cop->aox+Extraw(cop);
             cop->driver->aoy=cop->aoy+Extrah(cop);
@@ -417,7 +426,8 @@ static void Loadcopy(struct Copy *cop,struct Acmload *acml)
          }
       }
    }
-   else if(cop->driver && cop->driver->objecttype!=AOTP_DOCUMENT)
+   else if(cop->driver && cop->driver->objecttype!=AOTP_DOCUMENT
+        && cop->driver->objecttype!=AOTP_GOCOPY)
    {  if(acml->flags&ACMLF_RELOAD)
       {  Auload(url,AUMLF_IMAGE|AUMLF_RELOAD|PROXY(cop),cop->referer,NULL,cop->frame);
       }
@@ -546,7 +556,8 @@ static long Layoutcopy(struct Copy *cop,struct Amlayout *aml)
          cop->aow=MAX(cop->width,cop->driver->aow)+2*Extraw(cop);
          cop->aoh=MAX(cop->height,cop->driver->aoh)+2*Extrah(cop);
          /* Return value for plugins is undefined, really only keep AMLR_FHAGAIN. */
-         if(cop->driver->objecttype!=AOTP_DOCUMENT) result=0;
+         if(cop->driver->objecttype!=AOTP_DOCUMENT
+         && cop->driver->objecttype!=AOTP_GOCOPY) result=0;
       }
    }
    result|=AmethodasA(AOTP_FIELD,cop,aml);
@@ -795,7 +806,8 @@ static long Setcopy(struct Copy *cop,struct Amset *ams)
             }
             if(tag->ti_Data
             && (cop->flags&(CPYF_EMBEDDED|CPYF_BACKGROUND|CPYF_BGSOUND))
-            && ((struct Copydriver *)tag->ti_Data)->objecttype==AOTP_DOCUMENT)
+            && (((struct Copydriver *)tag->ti_Data)->objecttype==AOTP_DOCUMENT
+             || ((struct Copydriver *)tag->ti_Data)->objecttype==AOTP_GOCOPY))
             {  /* NEVER use a document as an embedded or background object */
                cop->flags|=CPYF_ERROR;
                cop->driver=NULL;
@@ -1300,8 +1312,9 @@ static long Hittestcopy(struct Copy *cop,struct Amhittest *amh)
             target=2;
             result|=AMHR_POPUP;
          }
-         else if(shapes && !(cop->flags&CPYF_BACKGROUND))
-         {  /* Our driver can handle input */
+         else if((shapes || (cop->driver && cop->driver->objecttype==AOTP_GOCOPY))
+              && !(cop->flags&CPYF_BACKGROUND))
+         {  /* Driver handles hits (image maps, or Go links/forms). */
             target=3;
          }
          else
@@ -1618,7 +1631,9 @@ static long Notifycopy(struct Copy *cop,struct Amnotify *amn)
    }
    else if(amn->nmsg->method==AOM_GETREXX)
    {  struct Amgetrexx *amg=(struct Amgetrexx *)amn->nmsg;
-      if(amg->info==AMGRI_IMAGES && (!cop->driver || cop->driver->objecttype!=AOTP_DOCUMENT))
+      if(amg->info==AMGRI_IMAGES && (!cop->driver
+         || (cop->driver->objecttype!=AOTP_DOCUMENT
+             && cop->driver->objecttype!=AOTP_GOCOPY)))
       {  UBYTE *type,*buf=NULL;
          if(cop->flags&CPYF_BGSOUND) type="BGSOUND";
          else if(cop->flags&CPYF_BACKGROUND) type="BACKGROUND";

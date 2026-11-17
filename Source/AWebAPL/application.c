@@ -28,6 +28,7 @@
 #include "startup.h"
 #include "jslib.h"
 #include "hotlist.h"
+#include "gocopy.h"
 #include <workbench/workbench.h>
 #include <workbench/icon.h>
 #include <intuition/pointerclass.h>
@@ -163,8 +164,8 @@ static struct TagItem animtimermap[]=
 static struct EasyStruct closereq=
 {  sizeof(struct EasyStruct),
    0,
-   "AWeb Request",
-   "AWeb can't close its screen.\nPlease close all windows.",
+   "AWebGo Request",
+   "AWebGo can't close its screen.\nPlease close all windows.",
    "OK",
 };
 
@@ -1048,6 +1049,12 @@ static void Appclosescreen(struct Application *app)
    {  AwebLog("exit","Appclosescreen: ENTER screen=%p",app->screen);
       app->flags&=~APPF_SCREENVALID;
       Tooltip(NULL,0,0);
+      /* Drop Go ttengine faces while the screen/windows still exist.
+       * Freeobject/AOM_DEINSTALL runs after CloseScreen; clearing a
+       * dangling Window RastPort there corrupts Exec MemLists. */
+      AwebLog("exit","Appclosescreen: before Freegocopyfonts");
+      Freegocopyfonts();
+      AwebLog("exit","Appclosescreen: after Freegocopyfonts");
       AwebLog("exit","Appclosescreen: before Screenvalid FALSE broadcast");
       Broadcastsafe(app,AOREL_APP_USE_SCREEN,
          AOAPP_Screenvalid,FALSE,
@@ -1573,7 +1580,7 @@ static long Getapplication(struct Application *app,struct Amset *ams)
             PUTATTR(tag,&pwfont);
             break;
          case AOAPP_Jcontext:
-            if(prefs.browser.dojs && Openjslib())
+            if(prefs.browser.dojs==DOJS_AWEBJS && Openjslib())
             {  if(!app->jcontext)
                {  app->jcontext=Newjcontext(app->screenname);
                }
@@ -1699,7 +1706,7 @@ static long Jsetupapplication(struct Application *app,struct Amjsetup *js)
    static UBYTE default_js_useragent[256];
    static BOOL default_js_useragent_init=FALSE;
    const UBYTE *osver;
-   if(prefs.browser.dojs && Openjslib())
+   if(prefs.browser.dojs==DOJS_AWEBJS && Openjslib())
    {  if(!app->jcontext)
       {  app->jcontext=Newjcontext(app->screenname);
       }
@@ -1719,13 +1726,13 @@ static long Jsetupapplication(struct Application *app,struct Amjsetup *js)
                }
                else
 #endif
-               {  strcpy(buf,"AWeb");
+               {  strcpy(buf,"AWebGo");
                }
                Jasgstring(app->jcontext,jv,buf);
             }
             if(jv=Jproperty(app->jcontext,app->jnavigator,"appName"))
             {  Setjproperty(jv,JPROPHOOK_READONLY,NULL);
-               p="AWeb";
+               p="AWebGo";
 #ifndef DEMOVERSION
                if(prefs.network.spoofid && *prefs.network.spoofid)
                {  if(STRNIEQUAL(prefs.network.spoofid,"Mozilla/",8)) p="Netscape";
@@ -1756,9 +1763,10 @@ static long Jsetupapplication(struct Application *app,struct Amjsetup *js)
             {  Setjproperty(jv,JPROPHOOK_READONLY,NULL);
                osver=Awebosversion();
                if(!default_js_useragent_init)
-               {  sprintf(default_js_useragent,
-                     "Mozilla/5.0 (AmigaOS; U; %s; en-US; rv:1.9.2.28) Gecko/20120306 Firefox/3.6.28",
-                     osver);
+               {  /* Keep navigator.userAgent aligned with the HTTP User-Agent. */
+                  sprintf(default_js_useragent,
+                     "Mozilla/5.0 (%s; compatible; AWebGo/%s)",
+                     osver,awebversion);
                   default_js_useragent_init=TRUE;
                }
 #ifndef DEMOVERSION

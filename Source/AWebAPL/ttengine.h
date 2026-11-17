@@ -33,14 +33,32 @@ BOOL InitTTEngine(void);
 /* Cleanup ttengine.library support */
 void FreeTTEngine(void);
 
+/* Optional: run before CloseLibrary(ttengine) — e.g. Go face-cache teardown. */
+void TTEngineSetPreClose(void (*fn)(void));
+
 /* Check if ttengine is available */
 BOOL TTEngineAvailable(void);
 
 /* Convert TextFont to ttengine font handle */
 APTR TTEngineOpenFont(struct TextFont *font);
 
+/* Open by NULL-terminated TT family table (Go / direct face lists). */
+APTR TTEngineOpenFamily(STRPTR *families,LONG size,LONG weight,LONG style);
+
 /* Close ttengine font handle */
 void TTEngineCloseFont(APTR ttfont);
+
+/* Soft-style bits for TTEngineBindFont (match ttengine TT_SoftStyle_*). */
+#define AWEB_TT_SOFT_NONE         0x0000
+#define AWEB_TT_SOFT_UNDERLINED   0x0001
+#define AWEB_TT_SOFT_OVERSTRIKED  0x0004
+
+/* Bind an opened TT face to (rp); encoding e.g. AWEB_TT_ENCODING_UTF8. */
+BOOL TTEngineBindFont(struct RastPort *rp,APTR ttfont,struct Window *win,
+   ULONG encoding,ULONG softstyle);
+
+/* Ascender of the TT face currently bound to (rp), or 0. */
+ULONG TTEngineGetAscender(struct RastPort *rp);
 
 /* Set font on rastport (uses ttengine if available, else standard SetFont) */
 /* If fontface is provided (CSS font-family string), it will be used directly with ttengine */
@@ -77,6 +95,9 @@ BOOL IsTTEngineFontActive(struct RastPort *rp);
 /* Drop ttengine overlay on (rp) so graphics Text()/TextFit() use the TextFont from SetFont.
  * Call before SetFont when switching an UTF-8 run from TTF metrics back to 7-bit ASCII. */
 void TTEngineClearRastPort(struct RastPort *rp);
+
+/* Apply SoftStyle for diskfont/Bullet; no-op when a ttengine face is active on (rp). */
+void TTEngineApplySoftStyle(struct RastPort *rp,USHORT style);
 
 /* Enable built-in JKFF mixed Shift_JIS rendering (no system patches). */
 void SetJkffEnable(BOOL on);

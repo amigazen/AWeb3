@@ -36,6 +36,9 @@
 #include "map.h"
 #include "jslib.h"
 #include "xhrjs.h"
+#ifdef AWEB4
+#include "wasmjs.h"
+#endif
 #include "css.h"
 #include <proto/exec.h>
 #include <proto/graphics.h>
@@ -270,6 +273,8 @@ static void Makeinfo(struct Document *doc,void *inf)
 /* Get the base URL (dynamic string) */
 static UBYTE *Getbaseurl(struct Document *doc)
 {  void *url=(void *)Agetattr(doc->source->source,AOSRC_Url);
+   /* AOURL_Url → Urladdress follows movedto so relative links use the
+    * post-redirect document address (trailing-slash directory URLs, etc.). */
    UBYTE *urlname=(UBYTE *)Agetattr(url,AOURL_Url);
    if(STRNEQUAL(urlname,"x-jsgenerated:",14))
    {  UBYTE *p=strchr(urlname+14,'/');
@@ -416,6 +421,8 @@ static long Parsedocument(struct Document *doc)
       }
       if(eof)
       {  doc->dflags|=DDF_DONE;
+         /* Deferred full-tree CSS reapply (skipped while HTML was streaming). */
+         ApplyDocCssIfReady(doc);
          if(doc->onload) Queuesetmsg(doc,DQID_ONLOAD);
       }
    }
@@ -1464,6 +1471,9 @@ static long Dragcopydocument(struct Document *doc,struct Amdragcopy *amd)
 
 static void Deinstalldocument(void)
 {  Exitxhrjs();
+#ifdef AWEB4
+   Exitwasmjs();
+#endif
    Exitdocjs();
 }
 
@@ -1529,6 +1539,9 @@ static long Dispatch(struct Document *doc,struct Amessage *amsg)
 BOOL Installdocument(void)
 {  Initdocjs();
    Initxhrjs();
+#ifdef AWEB4
+   Initwasmjs();
+#endif
    if(!Amethod(NULL,AOM_INSTALL,AOTP_DOCUMENT,Dispatch)) return FALSE;
    return TRUE;
 }

@@ -58,7 +58,7 @@ static UBYTE *classname[NR_OBJECTTYPES]=
    "50","51","52","53","54","55","56","57",
    "58","59","5A","5B","5C","5D","5E","5F",
    "IMGSOURCE","IMGCOPY","EXTPROG","SAVEAS","SOUNDSOURCE","SOUNDCOPY","DOCEXT","67",
-   "68","69","6A","6B","6C","6D","6E","6F",
+   "68","MTIMGSOURCE","6A","6B","6C","6D","6E","6F",
    "70","SOURCEDRIVER","COPYDRIVER",
 };
 
@@ -292,7 +292,11 @@ static ULONG Deinstall(void)
    struct Amessage amsg={ AOM_DEINSTALL };
    for(i=1;i<NR_OBJECTTYPES;i++)
    {  if(dispatchers[i])
-      {  dispatchers[i](NULL,&amsg);
+      {  /* Per-type breadcrumbs: MemList panics inside Freeobject leave the
+          * last "deinstall type=" line as the failing dispatcher. */
+         AwebLog("exit","Freeobject: deinstall type=%d", (int)i);
+         dispatchers[i](NULL,&amsg);
+         AwebLog("exit","Freeobject: deinstall type=%d done", (int)i);
       }
    }
    return 0;
@@ -441,10 +445,10 @@ ULONG Arender(struct Aobject *ao,struct Coords *coo,
 {  struct Amrender amr;
    amr.method=AOM_RENDER;
    amr.coords=coo;
-   amr.minx=minx;
-   amr.maxx=maxx;
-   amr.miny=miny;
-   amr.maxy=maxy;
+   amr.rect.minx=minx;
+   amr.rect.maxx=maxx;
+   amr.rect.miny=miny;
+   amr.rect.maxy=maxy;
    amr.flags=flags;
    amr.text=text;
    return AmethodA(ao,&amr);

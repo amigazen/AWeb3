@@ -54,9 +54,14 @@ struct Table
    USHORT tabframe;           /* Outer border frame type */
    short bortop,borbottom,borleft,borright;  /* Borders for each side */
    USHORT rules;              /* Rules type */
-   short spacing;             /* Cell spacing. Cell borders are included in spacing. */
+   short spacing;             /* Horizontal border-spacing (cellspacing). */
+   short spacingv;            /* Vertical border-spacing; 0 = use spacing */
    short padding;             /* Cell padding */
    short width;               /* Suggested table width */
+   long cssminw;              /* CSS min-width (px), 0=unset */
+   long cssmaxw;              /* CSS max-width (px), 0=unset */
+   long cssheight;            /* CSS height hint */
+   USHORT csshtype;           /* SWT_* or 0 */
    struct Aobject *caption;   /* Body object for caption */
    long capminw,capmaxw;      /* Widths of caption after measure */
    struct Aobject *curbody;   /* Current body or NULL */
@@ -81,6 +86,9 @@ struct Table
 #define TABF_COMPLETE      0x00000200  /* Definition is complete */
 #define TABF_LAYEDOUT      0x00000400  /* Table is layed out */
 #define TABF_BBLAYEDOUT    0x00000800  /* Bottom border is added */
+#define TABF_BORDERCOLLAPSE  0x00001000  /* CSS border-collapse: collapse */
+#define TABF_TABLELAYOUTFIXED 0x00002000 /* CSS table-layout: fixed */
+#define TABF_EMPTYCELLSHIDE  0x00004000  /* CSS empty-cells: hide */
 
 struct Coldef                 /* A <COL> definition */
 {  NODE(Coldef);
@@ -144,13 +152,11 @@ struct Tabcell
    void *bgimage;             /* Background image */
    struct Colorinfo *bgcolor,*bordercolor,*borderdark,*borderlight;
                               /* Common colours */
+   short borw_left,borw_top,borw_right,borw_bottom; /* CSS px per side, 0=default */
 };
 
 #define TABCF_NOWRAP       0x0001   /* No word wrapping in this cell */
-#define TABCF_BORLEFT      0x0010   /* Draw left border */
-#define TABCF_BORTOP       0x0020   /* Draw top border */
-#define TABCF_BORRIGHT     0x0040   /* Draw right border */
-#define TABCF_BORBOTTOM    0x0080   /* Draw bottom border */
+/* TABCF_BOR* live in table.h for css.c */
 #define TABCF_COLSPAN0     0x0100   /* Colspan until end of table */
 #define TABCF_ROWSPAN0     0x0200   /* Rowspan until end of table */
 
@@ -2168,8 +2174,26 @@ static long Settable(struct Table *tab,struct Amset *ams)
             {  tc->sheight=tag->ti_Data;
                tc->shtype=SWT_PIXELS;
             }
+            else
+            {  tab->cssheight=tag->ti_Data;
+               tab->csshtype=SWT_PIXELS;
+            }
             break;
          }
+         case AOTAB_Tabpercentheight:
+            tab->cssheight=tag->ti_Data;
+            tab->csshtype=SWT_PERCENT;
+            break;
+         case AOTAB_Tabheight:
+            tab->cssheight=tag->ti_Data;
+            tab->csshtype=SWT_PIXELS;
+            break;
+         case AOTAB_Minwidth:
+            tab->cssminw=MAX(0,(long)tag->ti_Data);
+            break;
+         case AOTAB_Maxwidth:
+            tab->cssmaxw=MAX(0,(long)tag->ti_Data);
+            break;
          case AOTAB_Halign:
          {  struct Tabcell *tc;
             tc=Getopencell(tab);
@@ -2187,6 +2211,25 @@ static long Settable(struct Table *tab,struct Amset *ams)
             break;
          case AOTAB_Cellspacing:
             tab->spacing=MAX(0,(short)tag->ti_Data);
+            tab->spacingv=0;
+            break;
+         case AOTAB_Borderspacing:
+            tab->spacing=MAX(0,(short)tag->ti_Data);
+            break;
+         case AOTAB_BorderspacingV:
+            tab->spacingv=MAX(0,(short)tag->ti_Data);
+            break;
+         case AOTAB_Bordercollapse:
+            SETFLAG(tab->flags,TABF_BORDERCOLLAPSE,tag->ti_Data);
+            break;
+         case AOTAB_Tablelayout:
+            SETFLAG(tab->flags,TABF_TABLELAYOUTFIXED,(tag->ti_Data!=0));
+            break;
+         case AOTAB_Captionside:
+            SETFLAG(tab->flags,TABF_CAPBOTTOM,(tag->ti_Data!=0));
+            break;
+         case AOTAB_Emptycells:
+            SETFLAG(tab->flags,TABF_EMPTYCELLSHIDE,(tag->ti_Data!=0));
             break;
          case AOTAB_Cellpadding:
             tab->padding=MAX(0,(short)tag->ti_Data);
@@ -2624,6 +2667,78 @@ void TableApplyCellAttrs(void *tableObj,void *cellBody,ULONG tag,long data)
       if(tc->swtype==SWT_PIXELS && tc->swidth>hcol->maxw)
       {  hcol->maxw=tc->swidth;
       }
+   }
+   tab->flags&=~TABF_LAYEDOUT;
+}
+
+#define TABCF_BORALL  (TABCF_BORLEFT|TABCF_BORTOP|TABCF_BORRIGHT|TABCF_BORBOTTOM)
+
+/* CSS border on TD/TH: use table grid lines instead of the cell body box. */
+void TableApplyCellBorderSides(void *tableObj,void *cellBody,struct Colorinfo *ci,
+   USHORT sides,BOOL fromCss,long borderWidth)
+{  struct Table *tab;
+   struct Tabcell *tc;
+   short bw;
+
+   tab=(struct Table *)tableObj;
+   tc=Findcellbybody(tab,cellBody);
+   if(!tc) return;
+   if(ci)
+   {  tc->bordercolor=ci;
+      tc->borderdark=ci;
+      tc->borderlight=ci;
+   }
+   if(!sides) sides=TABCF_BORALL;
+   tc->flags|=sides;
+   if(fromCss) tc->flags|=TABCF_BORCSS;
+   if(borderWidth > 0)
+   {  bw=(short)borderWidth;
+      if(sides & TABCF_BORLEFT) tc->borw_left=bw;
+      if(sides & TABCF_BORTOP) tc->borw_top=bw;
+      if(sides & TABCF_BORRIGHT) tc->borw_right=bw;
+      if(sides & TABCF_BORBOTTOM) tc->borw_bottom=bw;
+   }
+   if(!tab->rules) tab->rules=TABRUL_ALL;
+   if(tab->border < 1) tab->border=1;
+   if(!tab->tabframe && (tab->flags&TABF_BORDERCOLLAPSE)) tab->tabframe=TABFRM_ALL;
+   tab->flags&=~TABF_LAYEDOUT;
+}
+
+void TableClearCellBorderSides(void *tableObj,void *cellBody,USHORT sides)
+{  struct Table *tab;
+   struct Tabcell *tc;
+
+   tab=(struct Table *)tableObj;
+   tc=Findcellbybody(tab,cellBody);
+   if(!tc || !sides) return;
+   tc->flags&=~sides;
+   if(sides & TABCF_BORLEFT) tc->borw_left=0;
+   if(sides & TABCF_BORTOP) tc->borw_top=0;
+   if(sides & TABCF_BORRIGHT) tc->borw_right=0;
+   if(sides & TABCF_BORBOTTOM) tc->borw_bottom=0;
+   tab->flags&=~TABF_LAYEDOUT;
+}
+
+void TableApplyCellBorder(void *tableObj,void *cellBody,struct Colorinfo *ci)
+{  TableApplyCellBorderSides(tableObj,cellBody,ci,0,FALSE,0);
+}
+
+/* Apply width from CSS col/colgroup to the last declared column definition. */
+void TableSetLastColWidth(void *tableObj,ULONG wtag,short swidth)
+{  struct Table *tab;
+   struct Coldef *cd;
+   USHORT swtype;
+   if(!tableObj || swidth <= 0) return;
+   tab=(struct Table *)tableObj;
+   if(ISEMPTY(&tab->coldefs)) return;
+   if(wtag==AOTAB_Percentwidth) swtype=SWT_PERCENT;
+   else if(wtag==AOTAB_Relwidth) swtype=SWT_RELATIVE;
+   else swtype=SWT_PIXELS;
+   for(cd=tab->coldefs.last;cd->prev;cd=cd->prev)
+   {
+      cd->swidth=swidth;
+      cd->swtype=swtype;
+      if(cd->flags & CDF_FIRSTCOL) break;
    }
    tab->flags&=~TABF_LAYEDOUT;
 }

@@ -234,10 +234,22 @@ static long Dosubmitform(struct Form *frm,struct Afosubmit *afms,BOOL runonsubmi
    UBYTE *mapname=NULL;
    ULONG loadflags=0;
    struct Multipartdata *mpd=NULL;
+   UBYTE *actionurl;
+   extern BOOL httpdebug;
    /* Only submit if actor was SUBMIT button
     * -or- the only text input field
     * -or- any text input field if there is no submit button
     * -or- NULL (submit from image icon) */
+   if(httpdebug)
+   {  actionurl=frm->action?(UBYTE *)Agetattr(frm->action,AOURL_Url):(UBYTE *)"(null)";
+      AwebLog("form", "Dosubmitform action=%s method=%d submit=%p type=%d flags=0x%04x runonsubmit=%d",
+         actionurl?actionurl:(UBYTE *)"(null)",
+         (int)frm->method,
+         (void *)(afms?afms->submit:NULL),
+         (int)frm->type,
+         (unsigned)frm->flags,
+         (int)runonsubmit);
+   }
    if(frm->action
    && (!afms->submit || afms->submit->objecttype!=AOTP_INPUT || frm->type==FORTP_1INPUT
       || (afms->submit->objecttype==AOTP_INPUT && (frm->flags&FORF_NOSUBMIT))))
@@ -298,6 +310,10 @@ static long Dosubmitform(struct Form *frm,struct Afosubmit *afms,BOOL runonsubmi
       }
       if(mpd) Closempd(mpd);
       else Addtobuffer(&buf,"",1);
+      if(httpdebug && frm->method==FORMTH_POST && !mpd)
+      {  AwebLog("form", "Dosubmitform POST body len=%ld fields_amp=%d",
+            (long)(buf.buffer?strlen((char *)buf.buffer):0), (int)amp);
+      }
       if(!runonsubmit || Runjavascript(frm->frame,frm->onsubmit,&frm->jobject))
       {
          referer=(void *)Agetattr(frm->frame,AOFRM_Url);
@@ -319,6 +335,9 @@ static long Dosubmitform(struct Form *frm,struct Afosubmit *afms,BOOL runonsubmi
          }
          else
          {  url=Findurl((UBYTE *)Agetattr(frm->action,AOURL_Url),buf.buffer,0);
+            if(httpdebug)
+               AwebLog("form", "Dosubmitform GET query=%s url=%p window=%p",
+                  buf.buffer?buf.buffer:(UBYTE *)"",url,window);
             if(url)
             {  Auload(url,loadflags,referer,NULL,frm->frame);
                Inputwindoc(window,url,NULL,frameid);
@@ -326,9 +345,14 @@ static long Dosubmitform(struct Form *frm,struct Afosubmit *afms,BOOL runonsubmi
          }
       }
       else
-      {  if(mpd) Freemultipartdata(mpd);
+      {  if(httpdebug)
+            AwebLog("form", "Dosubmitform cancelled by onsubmit");
+         if(mpd) Freemultipartdata(mpd);
       }
       Freebuffer(&buf);
+   }
+   else if(httpdebug)
+   {  AwebLog("form", "Dosubmitform skipped (no action or submitter gate)");
    }
    return 0;
 }

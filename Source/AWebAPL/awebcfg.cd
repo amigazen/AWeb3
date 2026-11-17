@@ -588,16 +588,16 @@ MENU
 MSG_SET_MENULABEL_ITEM (//)
 Item
 ;
-;  Javascript choices
+;  Javascript engine choices (Off / AWebJS / QuickJS)
 ;
 MSG_SET_JS_OFF (122100//)
 Off
 ;
 MSG_SET_JS_11 (//)
-Fastidious
+AWebJS
 ;
 MSG_SET_JS_ALL (//)
-Omnivorous
+QuickJS
 ;
 ;  Gadget labels - general
 ;
@@ -686,7 +686,7 @@ MSG_SET_BROPT_POPUPRBUTTON (//)
 Ri_ght mouse button
 ;
 MSG_SET_BROPT_JAVASCRIPT (//)
-Use _JavaScript
+JavaScript _engine
 ;
 MSG_SET_BROPT_FRAMES (//)
 Use _frames

@@ -82,7 +82,8 @@ typedef void Repliedfunction(void *task,struct Taskmsg *msg);
    /* (void *) User data passed to the subtask. */
 
 #define AOTSK_Stacksize    (AOTSK_Dummy+3)   /* NEW */
-   /* (long) Stack size for the subtask. Default 20000. */
+   /* (long) Stack size for the subtask. Default: main process stack
+    * (max of SP bounds and pr_StackSize, at least 20000). */
 
 #define AOTSK_Name         (AOTSK_Dummy+4)   /* NEW */
    /* (UBYTE *) Process name for the subtask */
@@ -182,6 +183,9 @@ extern BOOL Isawebtask(struct Task *t);
 
 /* Number of subtasks abandoned after a sync stop timeout (exit robustness). */
 extern long Taskabandonedcount(void);
+
+/* Debug: how many messages sit on the main taskport right now. */
+extern long Taskportpending(void);
 
 #endif /* !NOPROTOTYPES */
 

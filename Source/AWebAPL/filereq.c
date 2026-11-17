@@ -304,7 +304,7 @@ static struct Filereq *Newfilereq(struct Amset *ams)
 {  struct Filereq *fr;
    UBYTE *p;
    if(fr=Allocobject(AOTP_FILEREQ,sizeof(struct Filereq),ams))
-   {  fr->title=Dupstr("AWeb",-1);
+   {  fr->title=Dupstr("AWebGo",-1);
       Setfilereq(fr,ams);
       p=PathPart(fr->buffer);
       strncpy(fr->drawer,fr->buffer,p-fr->buffer);

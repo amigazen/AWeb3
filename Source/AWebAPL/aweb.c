@@ -32,6 +32,9 @@
 #include "cidregistry.h"
 #include "ttengine.h"
 #include "bulletfont.h"
+#include "awebutf8.h"
+#include "gosource.h"
+#include "gocopy.h"
 #include <intuition/intuition.h>
 #include <intuition/intuitionbase.h>
 #include <intuition/gadgetclass.h>
@@ -82,8 +85,15 @@
 #include <libraries/commodities.h>
 #include <proto/commodities.h>
 
-__near long __stack=16384;
-const char *stack_cookie = "$STACK: 16384";
+/* The Go engine (Source/Go) runs in-process on this task, built
+ * NOSTACKCHECK.  It keeps buffers and per-level state off the stack and
+ * caps tree depth (worst case under 10 KB), but it runs beneath AWeb's own
+ * frames, so the stack is sized with a margin.
+ * Acid3 test 73 nests dispatchEvent ~20 deep through QuickJS trampolines;
+ * 32 KB soft-locks (NOSTACKCHECK) once that path actually runs.
+ * Request stack via $STACK only — do not declare __stack; SAS/C's stack
+ * swap path is buggy.  Workbench/CLI/ScanStackToken honour the cookie. */
+const char *stack_cookie = "$STACK: 262144";
 LONG oslibversion=40L;
 
 #ifdef DEVELOPER
@@ -1190,7 +1200,6 @@ static void Cleanup(void)
    Freetooltip();
    Freemime();
    Freeauthor();
-   Freecookie();
    AwebLog("exit","Cleanup: before Adisposeobject(aweb) aweb=%p",aweb);
    if(aweb)
    {  Adisposeobject(aweb);   /* MUST be called before Freerequest() */
@@ -1206,6 +1215,9 @@ static void Cleanup(void)
    AwebLog("exit","Cleanup: before Freeobject");
    Freeobject();  /* MUST be called before Freesupport(), Freeapplication() */
    AwebLog("exit","Cleanup: after Freeobject");
+   /* CSS cache masters outlive documents; drop after dispatchers are gone. */
+   GoCssCacheClear();
+   AwebLog("exit","Cleanup: after GoCssCacheClear");
 
    Freeapplication();   /* after Freeobject because it frees the JS context */
    AwebLog("exit","Cleanup: after Freeapplication");
@@ -1224,10 +1236,14 @@ static void Cleanup(void)
    wasmlib_open_failed=FALSE;
 #endif
    /* Freehttp while TCP is still up; Freetcp may run endtcpcmd and kill
-    * bsdsocket.  Freeprefs after Freetcp — endtcpcmd strings live in prefs. */
+    * bsdsocket.  Freeprefs after Freetcp — endtcpcmd strings live in prefs.
+    * Freecookie after Freehttp: amihttp cookie-jar hooks must not run against
+    * a freed cookie store (MemList panic on the next FreeMem). */
    AwebLog("exit","Cleanup: before Freehttp");
    Freehttp();    /* after Freeobject() because tasks must be stopped */
    AwebLog("exit","Cleanup: after Freehttp");
+   Freecookie();
+   AwebLog("exit","Cleanup: after Freecookie");
    Freenameserv();/* after Freeobject() because network tasks use hent structures freed here */
    AwebLog("exit","Cleanup: after Freenameserv");
    Freeamissl();  /* after Freehttp() because all SSL connections must be closed first */
@@ -1237,6 +1253,7 @@ static void Cleanup(void)
    Freeprefs();
    AwebLog("exit","Cleanup: after Freeprefs");
    FreeTTEngine(); /* Cleanup ttengine.library support */
+   FreeAwebUtf8();
 #ifdef AWEB4
    FreeBulletFont();
 #endif
@@ -1337,7 +1354,7 @@ void Lowlevelreq(UBYTE *msg,...)
    if(IntuitionBase)
    {  es.es_StructSize=sizeof(struct EasyStruct);
       es.es_Flags=0;
-      es.es_Title="AWeb";
+      es.es_Title="AWebGo";
       es.es_TextFormat=msg;
       es.es_GadgetFormat="OK" ;
       EasyRequestArgs(window,&es,NULL,args);
@@ -1458,8 +1475,8 @@ static BOOL Initcommodity(void)
    
    /* Initialize NewBroker structure */
    nb.nb_Version=NB_VERSION;
-   nb.nb_Name="AWeb";
-   nb.nb_Title="AWeb";
+   nb.nb_Name="AWebGo";
+   nb.nb_Title="AWebGo";
    nb.nb_Descr="The Amiga Web Browser";
    nb.nb_Unique=NBU_UNIQUE|NBU_NOTIFY; /* Unique name, notify on duplicate */
    nb.nb_Flags=COF_SHOW_HIDE; /* Support show/hide commands */
@@ -1508,14 +1525,15 @@ static BOOL Initall(void)
    if(!Initarexx()) return FALSE;   /* must be inited before window */
    if(!Initmime()) return FALSE;    /* must be inited before prefs */
    if(!Initdefprefs()) return FALSE;/* must be inited before prefs */
-   if(!Initprefs()) return FALSE;   /* must be inited before window,layout, cache */
-   /* Initialize ttengine.library support (optional, non-fatal) */
+   /* TTEngine + UTF-8 Latin fold + Bullet before Initprefs: Openfonts uses BulletFontOpen. */
    InitTTEngine();
+   InitAwebUtf8();
 #ifdef AWEB4
    /* Open bullet.library (optional) before Openfonts/BulletFontOpen.
     * Metric stubs still work if bullet is missing but ttengine is present. */
    if(!InitBulletFont()) return FALSE;
 #endif
+   if(!Initprefs()) return FALSE;   /* must be inited before window,layout, cache */
    if(!Initboopsi()) return FALSE;  /* must be inited before window */
    if(!Initrequest()) return FALSE; /* must be inited before io */
    if(!Installapplication()) return FALSE;   /* Opens the startup window */
@@ -1523,6 +1541,11 @@ static BOOL Initall(void)
    if(!Installscroller()) return FALSE;
    if(!Installdocsource()) return FALSE;
    if(!Installdocument()) return FALSE;
+   /* Go engine (AWebGo): optional alternate HTML path. Failure is non-fatal
+    * so classic DOCSOURCE/DOCUMENT still work if Go is not linked.
+    * Installgocopy() sets Godriversready() when both halves are usable. */
+   (void)Installgosource();
+   (void)Installgocopy();
    if(!Installdocext()) return FALSE;
    if(!Installbody()) return FALSE;
    if(!Installlink()) return FALSE;
@@ -1558,6 +1581,7 @@ static BOOL Initall(void)
    if(!Installfilereq()) return FALSE;
    if(!Installsaveas()) return FALSE;
    if(!Installimgsource()) return FALSE;
+   if(!Installmtimgsource()) return FALSE;
    if(!Installimgcopy()) return FALSE;
    if(!Installpopup()) return FALSE;
    if(!Installextprog()) return FALSE;
@@ -1934,12 +1958,40 @@ int main(int fromcli,struct WBStartup *wbs)
 #endif
 #endif
       while(!quit)
-      {  /* Don't wait if there are still queuenodes queued */
+      {  ULONG pending;
+         long portn;
+         static ULONG hb_secs;
+         /* Don't wait if there are still queuenodes queued */
+         pending=SetSignal(0,0);
+         portn=Taskportpending();
+         if(httpdebug)
+         {  ULONG nows,nowm;
+            CurrentTime(&nows,&nowm);
+            if(hb_secs==0) hb_secs=nows;
+            if(nows!=hb_secs)
+            {  AwebLog("loop","heartbeat secs=%lu pending=%08lx portn=%ld quit=%d",
+                  (unsigned long)nows,(unsigned long)pending,portn,quit?1:0);
+               hb_secs=nows;
+            }
+            /* portn>0 with Wait about to sleep ⇒ lost signal if we hang here. */
+            AwebLog("loop","Wait mask=%08lx pending=%08lx portn=%ld portempty=%d qempty=%d",
+               (unsigned long)(waitmask|SIGBREAKF_CTRL_C),
+               (unsigned long)pending,portn,portn>0?0:1,
+               ISEMPTY(&setmsgqueue)?1:0);
+         }
          if(ISEMPTY(&setmsgqueue))
-         {  getmask=Wait(waitmask|SIGBREAKF_CTRL_C);
+         {  if(httpdebug)
+               AwebLog("loop","block: ENTER Wait");
+            getmask=Wait(waitmask|SIGBREAKF_CTRL_C);
+            if(httpdebug)
+               AwebLog("loop","block: LEAVE Wait woke sigs=%08lx",
+                  (unsigned long)getmask);
          }
          else
          {  getmask=SetSignal(0,0);
+            if(httpdebug)
+               AwebLog("loop","poll sigs=%08lx (setmsgqueue busy)",
+                  (unsigned long)getmask);
          }
          if(getmask&SIGBREAKF_CTRL_C)
          {  Quit(TRUE);
@@ -1947,7 +1999,11 @@ int main(int fromcli,struct WBStartup *wbs)
          }
          for(i=0;i<16;i++)
          {  if((getmask&(1<<(i+16))) && processfun[i])
-            {  processfun[i]();
+            {  if(httpdebug)
+                  AwebLog("loop","processfun bit=%d enter",i+16);
+               processfun[i]();
+               if(httpdebug)
+                  AwebLog("loop","processfun bit=%d leave",i+16);
             }
          }
          if(flushsources)
@@ -1955,7 +2011,9 @@ int main(int fromcli,struct WBStartup *wbs)
             flushsources=FALSE;
          }
          if(updateframes)
-         {  Doupdateframes();
+         {  if(httpdebug) AwebLog("loop","block: ENTER Doupdateframes");
+            Doupdateframes();
+            if(httpdebug) AwebLog("loop","block: LEAVE Doupdateframes");
             updateframes=FALSE;
          }
          Setmsgqueue();

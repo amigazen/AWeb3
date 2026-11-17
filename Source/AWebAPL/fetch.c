@@ -80,14 +80,27 @@ struct Fetch
 #define FCHF_VIEWSOURCE    0x00020000  /* view-source: URL - render as plain text */
 
 /* File-local status bar helpers (after struct Fetch and FCHF_* so types and macros exist). */
+/* Match suffix on the path only — ignore ?query and #fragment so
+ * an.css?v=2 and CDN /file.css?hash still classify correctly. */
 static BOOL Fetchurlsuffixci(UBYTE *u,UBYTE *suf)
-{  long lu;
+{  long end;
    long ls;
    if(!u || !suf) return FALSE;
-   lu=(long)strlen((char *)u);
+   end=0;
+   while(u[end] && u[end]!='?' && u[end]!='#') end++;
    ls=(long)strlen((char *)suf);
-   if(lu<ls) return FALSE;
-   return BOOLVAL(STRNIEQUAL(u+lu-ls,suf,ls));
+   if(end<ls) return FALSE;
+   return BOOLVAL(STRNIEQUAL(u+end-ls,suf,ls));
+}
+
+static BOOL Fetchurlisfont(UBYTE *u)
+{  if(!u) return FALSE;
+   if(Fetchurlsuffixci(u,(UBYTE *)".woff2")) return TRUE;
+   if(Fetchurlsuffixci(u,(UBYTE *)".woff")) return TRUE;
+   if(Fetchurlsuffixci(u,(UBYTE *)".ttf")) return TRUE;
+   if(Fetchurlsuffixci(u,(UBYTE *)".otf")) return TRUE;
+   if(Fetchurlsuffixci(u,(UBYTE *)".eot")) return TRUE;
+   return FALSE;
 }
 
 static void Fetchresourceprefix(struct Fetch *fch,UBYTE *out,long outmax)
@@ -106,12 +119,19 @@ static void Fetchresourceprefix(struct Fetch *fch,UBYTE *out,long outmax)
    }
    u=fch->name;
    if(!u) return;
-   if(Fetchurlsuffixci(u,(UBYTE *)".css"))
+   if((fch->loadflags&AUMLF_CSS) || Fetchurlsuffixci(u,(UBYTE *)".css"))
    {  strncpy((char *)out,"CSS: ",(int)outmax-1);
       out[outmax-1]='\0';
       return;
    }
-   if(Fetchurlsuffixci(u,(UBYTE *)".js") || Fetchurlsuffixci(u,(UBYTE *)".mjs"))
+   if(Fetchurlisfont(u))
+   {  strncpy((char *)out,"Font: ",(int)outmax-1);
+      out[outmax-1]='\0';
+      return;
+   }
+   if((fch->loadflags&AUMLF_SCRIPT)
+   || Fetchurlsuffixci(u,(UBYTE *)".js")
+   || Fetchurlsuffixci(u,(UBYTE *)".mjs"))
    {  strncpy((char *)out,"JavaScript: ",(int)outmax-1);
       out[outmax-1]='\0';
       return;
@@ -505,18 +525,59 @@ static void Checkwaitrequests(void)
    }
 }
 
-/* Put fetch in a queue, non-image fetches at higher priority. */
+/* Queue priority: HTML > CSS/font > JavaScript > other > images.
+ * Lower number dequeues first when a net/local slot frees. */
+#define FPRI_HTML   0
+#define FPRI_CSS    1
+#define FPRI_JS     2
+#define FPRI_OTHER  3
+#define FPRI_IMAGE  4
+
+/* Keep this many net slots free of images so a late CSS/HTML fetch can
+ * start without waiting for an image to finish (browser-style urgency). */
+#define FETCH_CRIT_RESERVE  2
+
+static int Fetchqueueprio(struct Fetch *fch)
+{  if(!fch) return FPRI_OTHER;
+   if(fch->flags&FCHF_IMAGE) return FPRI_IMAGE;
+   if(fch->loadflags&AUMLF_CSS) return FPRI_CSS;
+   if(fch->loadflags&AUMLF_SCRIPT) return FPRI_JS;
+   /* Unmarked loads: classify by URL suffix when callers omit AUMLF_*. */
+   if(fch->name)
+   {  if(Fetchurlsuffixci(fch->name,(UBYTE *)".css") || Fetchurlisfont(fch->name))
+         return FPRI_CSS;
+      if(Fetchurlsuffixci(fch->name,(UBYTE *)".js")
+      || Fetchurlsuffixci(fch->name,(UBYTE *)".mjs"))
+         return FPRI_JS;
+   }
+   if(fch->loadflags&AUMLF_DOCEXT) return FPRI_OTHER;
+   return FPRI_HTML;
+}
+
+/* Images may not fill the whole pool — critical traffic uses the reserve. */
+static long Netslotlimit(struct Fetch *fch)
+{  long max;
+   long reserve;
+   max=prefs.network.maxconnect;
+   if(max<1) max=1;
+   if(Fetchqueueprio(fch)<FPRI_IMAGE) return max;
+   reserve=FETCH_CRIT_RESERVE;
+   if(reserve>=max) reserve=max-1;
+   if(reserve<0) reserve=0;
+   max-=reserve;
+   if(max<1) max=1;
+   return max;
+}
+
+/* Insert ahead of the first lower-priority waiter (stable among equals). */
 static void Addtoqueue(LIST(Fetch) *queue,struct Fetch *fch)
 {  struct Fetch *fa;
-   if(fch->flags&FCHF_IMAGE)
-   {  ADDTAIL(queue,fch);
+   int prio;
+   prio=Fetchqueueprio(fch);
+   for(fa=queue->first;fa->next;fa=fa->next)
+   {  if(Fetchqueueprio(fa)>prio) break;
    }
-   else
-   {  for(fa=queue->first;fa->next;fa=fa->next)
-      {  if(fa->flags&FCHF_IMAGE) break;
-      }
-      INSERT(queue,fch,fa->prev);
-   }
+   INSERT(queue,fch,fa->prev);
 }
 
 /* Check the queues as a result of this fetch terminating */
@@ -527,14 +588,22 @@ static void Checkqueues(struct Fetch *tfch)
       if(tfch->flags&FCHF_LOCALSLOT) nrlocal--;
       tfch->flags&=~FCHF_USESLOT;
    }
-   while(nrnet<prefs.network.maxconnect && (fch=REMHEAD(&netqueue)))
-   {  ADDTAIL(&running,fch);
+   /* Priority queue: head is always the most urgent waiter.  If that head
+    * is an image past Netslotlimit, only images remain — stop. */
+   while(nrnet<prefs.network.maxconnect)
+   {  fch=netqueue.first;
+      if(!fch || !fch->next) break;
+      if(nrnet>=Netslotlimit(fch)) break;
+      REMHEAD(&netqueue);
+      ADDTAIL(&running,fch);
       fch->flags&=~FCHF_QUEUED;
       {  extern BOOL httpdebug;
          if(httpdebug)
-            AwebLog("fetch", "Checkqueues: DEQUEUE-NET url=%s nrnet=%ld/%ld",
+            AwebLog("fetch", "Checkqueues: DEQUEUE-NET url=%s prio=%ld nrnet=%ld/%ld lim=%ld",
                fch->name? (char *)fch->name : "(null)",
-               (long)nrnet,(long)prefs.network.maxconnect);
+               (long)Fetchqueueprio(fch),
+               (long)nrnet,(long)prefs.network.maxconnect,
+               (long)Netslotlimit(fch));
       }
       if(!Dostartdriver(fch))
       {  Asrcupdatetags(fch->url,fch,
@@ -801,7 +870,7 @@ static void Driverfunction(struct Fetch *fch)
    {  struct Jcontext *jc;
       struct Jvar *jv;
       UBYTE *result;
-      if(prefs.browser.dojs && Openjslib())
+      if(prefs.browser.dojs==DOJS_AWEBJS && Openjslib())
       {  Runjavascript(fch->jframe,Unescape(fch->name+11),NULL);
          jc=(struct Jcontext *)Agetattr(Aweb(),AOAPP_Jcontext);
          if(jv=Jgetreturnvalue(jc))
@@ -974,16 +1043,18 @@ static BOOL Startdriver(struct Fetch *fch)
                (long)nrlocal,(long)prefs.network.maxdiskread);
          result=TRUE;
       }
-      else if((fch->flags&FCHF_NETSLOT) && nrnet>=prefs.network.maxconnect)
+      else if((fch->flags&FCHF_NETSLOT) && nrnet>=Netslotlimit(fch))
       {  REMOVE(fch);
          Addtoqueue(&netqueue,fch);
          fch->flags|=FCHF_QUEUED;
          if(fch->netstat) Chgnetstat(fch->netstat,NWS_QUEUED,0,0);
          else fch->netstat=Addnetstat(fch,(UBYTE *)Agetattr(fch->url,AOURL_Url),NWS_QUEUED,TRUE);
          if(httpdebug)
-            AwebLog("fetch", "Startdriver: QUEUED-NET url=%s nrnet=%ld/%ld",
+            AwebLog("fetch", "Startdriver: QUEUED-NET url=%s prio=%ld nrnet=%ld/%ld lim=%ld",
                fch->name? (char *)fch->name : "(null)",
-               (long)nrnet,(long)prefs.network.maxconnect);
+               (long)Fetchqueueprio(fch),
+               (long)nrnet,(long)prefs.network.maxconnect,
+               (long)Netslotlimit(fch));
          result=TRUE;
       }
       else
@@ -1183,14 +1254,25 @@ static long Updatefetch(struct Fetch *fch,struct Amset *ams)
             case AOURL_Seeother:
                fch->total=0;  /* Prevent "incomplete file" requester */
                break;
+            case AOURL_Retarget:
+               /* In-fetch address update only — body continues on this driver. */
+               break;
+            case AOURL_Error:
+               /* 4xx/5xx often advertise Content-Length then deliver no (or
+                * short) body before Terminate — same incomplete trap as a
+                * mid-redirect.  Zero total so autodocs 404s etc. do not open
+                * the "save incomplete file" requester. */
+               if(tag->ti_Data) fch->total=0;
+               break;
             case AOURL_Gohistory:
                Gohistory(Findwindow(fch->windowkey),(long)tag->ti_Data);
                break;
          }
       }
    }
-   /* If we are already disposed, or we should retry, don't forward. */
-   if(fch->flags&(FCHF_DISPOSED|FCHF_POSTNOGOOD))
+   /* Disposed, cancelled (navigated away), or POST retry — do not push
+    * bytes into a document that is gone or no longer wants this fetch. */
+   if(fch->flags&(FCHF_DISPOSED|FCHF_CANCELLED|FCHF_POSTNOGOOD))
    {  forward=FALSE;
    }
    /* Forward this message. Build status text */
@@ -1408,6 +1490,13 @@ static long Getfetch(struct Fetch *fch,struct Amset *ams)
       {  case AOFCH_Url:
             PUTATTR(tag,fch->url);
             break;
+         case AOFCH_Cancel:
+            /* Loadurl must not hijack a cancelled fetch: Cancelwindowfetches
+             * marks FCHF_CANCELLED but leaves url->fetch set until the task
+             * stops, so history Back would attach to a fetch that never
+             * delivers a driver and the display would not change. */
+            PUTATTR(tag,BOOLVAL(fch->flags&FCHF_CANCELLED));
+            break;
          case AOFCH_Postmsg:
             PUTATTR(tag,fch->postmsg);
             break;
@@ -1460,52 +1549,50 @@ static long Dispatch(struct Fetch *fch,struct Amessage *amsg)
 
 /*------------------------------------------------------------------------*/
 
+/* TRUE when this fetch is a subordinate resource of a document (image,
+ * stylesheet, script, other DOCEXT) rather than the main document itself. */
+static BOOL Fetchissubordinate(struct Fetch *fch)
+{  if(!fch) return FALSE;
+   if(fch->flags&FCHF_IMAGE) return TRUE;
+   if(fch->loadflags&(AUMLF_IMAGE|AUMLF_CSS|AUMLF_SCRIPT|AUMLF_DOCEXT))
+      return TRUE;
+   return FALSE;
+}
+
 /* Cancel all fetches that have the specified referer URL string */
 void Cancelfetchesbyreferer(UBYTE *refererurl)
 {  struct Fetch *fch,*next;
-   void *url;
    if(!refererurl) return;
    /* Check all fetch lists: running, netqueue, localqueue, channels */
    for(fch=running.first;fch->next;fch=next)
    {  next=fch->next;
       if(fch->referer && STRIEQUAL(fch->referer,refererurl))
-      {  /* Only cancel subordinate fetches (images/CSS/etc.) of the old document.
-          * Do NOT cancel a main document fetch that happens to use that old URL
-          * as its Referer: header. */
-         url=fch->url;
-         if(url && Agetattr(url,AOURL_Input))
-         {  continue;
-         }
+      {  /* Cancel page assets.  Leave a main-document navigation that only
+          * happens to send the old page as its Referer: header alone.
+          * (AOURL_Input is true for every in-flight URL — including images —
+          * so it must not be used as the subordinate test.) */
+         if(!Fetchissubordinate(fch)) continue;
          Asetattrs(fch,AOFCH_Cancel,TRUE,TAG_END);
       }
    }
    for(fch=netqueue.first;fch->next;fch=next)
    {  next=fch->next;
       if(fch->referer && STRIEQUAL(fch->referer,refererurl))
-      {  url=fch->url;
-         if(url && Agetattr(url,AOURL_Input))
-         {  continue;
-         }
+      {  if(!Fetchissubordinate(fch)) continue;
          Asetattrs(fch,AOFCH_Cancel,TRUE,TAG_END);
       }
    }
    for(fch=localqueue.first;fch->next;fch=next)
    {  next=fch->next;
       if(fch->referer && STRIEQUAL(fch->referer,refererurl))
-      {  url=fch->url;
-         if(url && Agetattr(url,AOURL_Input))
-         {  continue;
-         }
+      {  if(!Fetchissubordinate(fch)) continue;
          Asetattrs(fch,AOFCH_Cancel,TRUE,TAG_END);
       }
    }
    for(fch=channels.first;fch->next;fch=next)
    {  next=fch->next;
       if(fch->referer && STRIEQUAL(fch->referer,refererurl))
-      {  url=fch->url;
-         if(url && Agetattr(url,AOURL_Input))
-         {  continue;
-         }
+      {  if(!Fetchissubordinate(fch)) continue;
          Asetattrs(fch,AOFCH_Cancel,TRUE,TAG_END);
       }
    }

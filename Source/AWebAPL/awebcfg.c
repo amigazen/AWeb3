@@ -19,9 +19,17 @@
 /* awebcfg.c - AWeb configuration tool */
 
 #include "awebcfg.h"
+#include <proto/graphics.h>
 
-__near long __stack=8192;
+/* $STACK only — no __stack (SAS/C stack-swap bug). */
 const char *stack_cookie = "$STACK: 8192";
+
+/* defprefs.o (built with AWEB4) calls AwebCloseBrowserFont().  AWeb links
+ * the real closer from bulletfont.o; AWebCfg does not, so provide a
+ * CloseFont-only stub here for the shared Freefontalias / Freeprefs path. */
+void AwebCloseBrowserFont(struct TextFont *tf)
+{  if(tf) CloseFont(tf);
+}
 
 // Library base pointers - only declare those that don't have proto headers
 // Note: gradientslider.gadget doesn't have a proto file in the Amiga NDK

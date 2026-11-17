@@ -374,8 +374,12 @@ static UBYTE *Breakup(UBYTE *url,UBYTE **domain,UBYTE **path)
       else pate=pat+1;
    }
    else
-   {  pat="/";
-      pate=p+1;
+   {  /* Host-only URL (https://host or https://host?query) — no path
+       * segment. Use a literal "/" and keep pate/pat in the same object so
+       * pate-pat is defined; pointing pate at url+1 was UB and could make
+       * ALLOCTYPE fail so Set-Cookie (e.g. Anubis verification) was dropped. */
+      pat="/";
+      pate=pat+1;
    }
    if(buf=ALLOCTYPE(UBYTE,(dome-dom+1)+(pate-pat+1),MEMF_CLEAR|MEMF_PUBLIC))
    {  *domain=buf;
@@ -453,14 +457,18 @@ static BOOL Matchdomainsend(UBYTE *ckdomain,UBYTE *domain)
    return match;
 }
 
-/* See if path matches orgpath */
+/* See if cookie path matches request/origin path (RFC 6265 prefix rules). */
 static BOOL Matchpath(UBYTE *path,UBYTE *orgpath)
 {  long len,orglen;
    BOOL match=FALSE;
    if(path && orgpath)
    {  len=strlen(path);
-      orglen=strlen(path);
-      if(STRNEQUAL(path,orgpath,len))
+      orglen=strlen(orgpath);
+      /* Cookie-path "/" matches every absolute request path on the host. */
+      if(len==1 && path[0]=='/')
+      {  match=(orglen>0 && orgpath[0]=='/');
+      }
+      else if(orglen>=len && STRNEQUAL(path,orgpath,len))
       {  if(orglen==len) match=TRUE;
          else if(orgpath[len]=='/') match=TRUE;
       }
@@ -649,8 +657,13 @@ static void Parsecookie(UBYTE *cookiespec,UBYTE *orgdomain,UBYTE *orgpath,ULONG 
       /* Domain must not match any "no-cookie" domains */
       if(domain && Nocookie(domain)) domain=NULL;
       if(domain && path)
-      {  if(!orgdomain
+      {  /* Anubis challenge cookies are short-lived bot-wall tokens, not
+          * tracking cookies — accept quietly so pass-challenge can succeed. */
+         if(name && STRNIEQUAL(name,"techaro.lol-anubis-",18))
+            ok=COOKIE_ACCEPT;
+         if(!orgdomain
          || prefs.network.cookies==COOKIES_QUIET
+         || ok==COOKIE_ACCEPT
          || (ok=Knowncookie(domain,path,name))
          || (ok=Askcookie(domain,path,name,value,expires,maxage,comment,secure)))
          {  if(ck=ALLOCSTRUCT(Cookie,1,MEMF_PUBLIC|MEMF_CLEAR))
@@ -671,6 +684,11 @@ static void Parsecookie(UBYTE *cookiespec,UBYTE *orgdomain,UBYTE *orgpath,ULONG 
                   if(ok==COOKIE_ACCEPT) flags|=COOF_ACCEPT;
                   ck->flags=flags;
                   Addcookie(ck);
+                  if(ok==COOKIE_ACCEPT && name
+                  && STRNIEQUAL(name,"techaro.lol-anubis-",18))
+                  {  AwebLog("cookie","store anubis name=%s domain=%s path=%s",
+                        name,domain,path);
+                  }
                   if(orgdomain && ck->expires)
                   {  Savecookies();
                   }

@@ -992,7 +992,7 @@ void Demorequest(void)
 {
 #ifdef NETDEMO
 #ifndef OSVERSION
-   Syncrequest("AWeb DEMO version",
+   Syncrequest("AWebGo DEMO version",
       "There is no longer a demo version build"
       "_OK",
 #ifdef DEVELOPER

@@ -29,6 +29,7 @@
 #include "startup.h"
 #include "task.h"
 #include "locale.h"
+#include "gocopy.h"
 #include <intuition/intuition.h>
 #include <intuition/intuitionbase.h>
 #include <intuition/gadgetclass.h>
@@ -77,8 +78,12 @@
 #include <proto/colorwheel.h>
 #include <proto/timer.h>
 
-__near long __stack=16384;
-const char *stack_cookie = "$STACK: 16384";
+/*
+ * $STACK only — no __stack (SAS/C stack-swap bug).
+ * Acid3 test 73 nests dispatchEvent ~20 deep through QuickJS trampolines;
+ * 16–64 KB soft-locks (NOSTACKCHECK) once that path actually runs.
+ */
+const char *stack_cookie = "$STACK: 262144";
 
 #ifdef DEVELOPER
 #define PROFILE
@@ -1054,7 +1059,6 @@ static void Cleanup(void)
 #ifndef LOCALONLY
    Freeauthor();
 #endif
-   Freecookie();
    if(aweb)
    {  Adisposeobject(aweb);   /* MUST be called before Freerequest() */
       aweb=NULL;
@@ -1065,6 +1069,7 @@ static void Cleanup(void)
    Freeboopsi();
    Freerequest();
    Freeobject();  /* MUST be called before Freesupport(), Freeapplication() */
+   GoCssCacheClear();
 
    Freeapplication();   /* after Freeobject bcz it frees the JS context */
    Freearexx();   /* after Freeobject() bcz it waits for scripts to complete */
@@ -1081,8 +1086,10 @@ static void Cleanup(void)
    wasmlib_open_failed=FALSE;
 #ifndef LOCALONLY
    /* Freehttp while TCP is still up; Freetcp may kill bsdsocket.  Freeprefs
-    * after Freetcp — endtcpcmd strings live in prefs. */
+    * after Freetcp — endtcpcmd strings live in prefs.  Freecookie after the
+    * amihttp cookie jar is disposed so hooks cannot touch a freed store. */
    Freehttp();    /* after Freeobject() bcz tasks must be stopped */
+   Freecookie();
    Freenameserv();/* after Freeobject() bcz network tasks use hent structures freed here */
    Freeamissl();  /* after Freehttp() bcz all SSL connections must be closed first */
    Freetcp();
@@ -1165,7 +1172,7 @@ void Lowlevelreq(UBYTE *msg,...)
    if(IntuitionBase)
    {  es.es_StructSize=sizeof(struct EasyStruct);
       es.es_Flags=0;
-      es.es_Title="AWeb";
+      es.es_Title="AWebGo";
       es.es_TextFormat=msg;
       es.es_GadgetFormat="OK" ;
       EasyRequestArgs(window,&es,NULL,args);
@@ -1310,6 +1317,7 @@ static BOOL Initall(void)
    if(!Installfilereq()) return FALSE;
    if(!Installsaveas()) return FALSE;
    if(!Installimgsource()) return FALSE;
+   if(!Installmtimgsource()) return FALSE;
    if(!Installimgcopy()) return FALSE;
    if(!Installpopup()) return FALSE;
    if(!Installextprog()) return FALSE;

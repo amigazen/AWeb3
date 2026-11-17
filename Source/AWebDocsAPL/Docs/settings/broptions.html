@@ -30,24 +30,21 @@ Use this chooser to select the <a href=../htmlmode.html>HTML mode</a>.
 It is recommended that you leave this set to <em>tolerant</em> unless you
 encounter problems with a page.
 
-<h2><a name=javascript>Use JavaScript</a></h2>
-This chooser determines if and how AWeb will interpret <a href="../javascript.html">
-JavaScript</a> in documents. It offers you the following choices:
+<h2><a name=javascript>JavaScript engine</a></h2>
+This chooser selects which engine interprets <a href="../javascript.html">
+JavaScript</a> in documents:
 <table>
 <tr><th align=left valign=top>Off
    <td>No JavaScript is interpreted.
-<tr><th align=left valign=top>Fastidious
-   <td>Picky mode; Only JavaScript version 1.1 or lower is executed. If a run-time
-      error occurs, an error requester is shown (unless you have selected not
-      to <a href="#jserrors">show JavaScript errors</a>) and execution is stopped.
-<tr><th align=left valign=top>Omnivorous
-   <td>Execution of all JavaScript programs is attempted, even of those with versions
-      that are not yet implemented in AWeb. In this mode, no run-time error requesters
-      are shown, and execution will continue even after errors are encountered.<br>
-      <b>WARNING</b> Because execution continues even after possibly vital JavaScript
-      commands were in error, execution might go on endlessly. Use the &quot;Break
-      JavaScript&quot; menu item or its shortcut (Amiga-X by default) to stop execution
-      in this case.
+<tr><th align=left valign=top>AWebJS
+   <td>Classic AWebJS 1.x via <code>awebjs.aweblib</code>. Used with the legacy
+      HTML path. Only JavaScript 1.1 or lower is executed; run-time errors stop
+      the script (unless you have selected not to
+      <a href="#jserrors">show JavaScript errors</a>).
+<tr><th align=left valign=top>QuickJS
+   <td>Modern QuickJS driving the Go document engine (Acid3 / DOM Level 2).
+      On Amiga this needs <code>quickjs.library</code>; the host build links
+      QuickJS statically. AWebJS is not used in this mode.
 </table>
 
 <h2><a name=jserrors>Show JavaScript errors</a></h2>

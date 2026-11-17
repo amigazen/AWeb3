@@ -647,6 +647,7 @@ static BOOL Dogo(struct Arexxcmd *ac,struct Awindow *win,
 {  ULONG tag=0;
    long i;
    void *whis,*nwhis;
+   extern BOOL httpdebug;
    if(win)
    {  if(home)
       {  if(*prefs.network.homeurl) Followurlname(win,prefs.network.homeurl,0);
@@ -674,7 +675,17 @@ static BOOL Dogo(struct Arexxcmd *ac,struct Awindow *win,
             }
             if(!whis) whis=nwhis;
             if(whis && whis!=win->hiswhis)
-            {  Followhis(win,whis);
+            {  if(httpdebug)
+               {  AwebLog("nav", "Dogo %s from=%p to=%p",
+                     back?"BACK":(fwd?"FORWARD":"?"),
+                     win->hiswhis,whis);
+               }
+               Followhis(win,whis);
+            }
+            else if(httpdebug)
+            {  AwebLog("nav", "Dogo %s NOOP hiswhis=%p prev/next=%p",
+                  back?"BACK":(fwd?"FORWARD":"?"),
+                  win->hiswhis,whis);
             }
          }
       }
@@ -745,7 +756,7 @@ static BOOL Dojavascript(struct Arexxcmd *ac,struct Awindow *win,UBYTE *source,
    struct Jvar *jv;
    UBYTE *result,*p;
    UBYTE *srcbuf=NULL;
-   if(win && prefs.browser.dojs)
+   if(win && prefs.browser.dojs==DOJS_AWEBJS)
    {  if(!source && file)
       {  long fh;
          struct FileInfoBlock *fib;

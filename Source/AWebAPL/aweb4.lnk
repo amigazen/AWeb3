@@ -6,18 +6,21 @@ FROM     lib:c.o aweb.o aweblog.o locale.o memory.o version.o boopsi.o support.o
          popup.o search.o print.o printwin.o info.o saveiff.o
          netstat.o hotlist.o whiswin.o cabrowse.o
          url.o source.o copy.o copyjs.o cache.o cookie.o fetch.o mime.o
-         local.o httpcch.o http_amihttp.o xaweb.o ciddataurls.o cidregistry.o
+         local.o httpcch.o http_amihttp.o anubis.o xaweb.o ciddataurls.o cidregistry.o
          tcp.o tcperr.o nameserv.o author.o
          awebtcp.o awebamitcp.o amissl.o
-         sourcedriver.o docsource.o imgsource.o extprog.o saveas.o soundsource.o
-         docext.o css.o ttengine.o
+         sourcedriver.o docsource.o imgsource.o mtimgsource.o extprog.o saveas.o soundsource.o
+         docext.o css.o ttengine.o bulletfont.o awebutf8.o gosource.o gocopy.o wasmrun.o wasmjs.o
          copydriver.o document.o docjs.o xhrjs.o jsonparse.o imgcopy.o soundcopy.o
          parse.o markdown.o html.o body.o frameset.o link.o map.o area.o form.o
          element.o break.o text.o ruler.o bullet.o table.o name.o
          field.o input.o checkbox.o radio.o select.o textarea.o button.o
          hidden.o filefield.o
+         /Go/util.o /Go/memory.o /Go/atom.o /Go/tags.o /Go/entities.o
+         /Go/dom.o /Go/enghtml.o /Go/engcss.o /Go/csscache.o /Go/style.o /Go/box.o
+         /Go/layout.o /Go/paint.o /Go/emoji.o /Go/raster.o /Go/font.o /Go/goapi.o
 
-TO       AWeb4
+TO       AWeb
 
 DEFINE   __CXM33=__UCXM33
 DEFINE   __CXD33=__UCXD33

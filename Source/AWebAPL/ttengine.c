@@ -35,7 +35,7 @@
 /* Include ttengine library headers */
 #include <libraries/ttengine.h>
 #include <clib/ttengine_protos.h>
-#include <pragma/ttengine_lib.h>
+#include <pragmas/ttengine_pragmas.h>
 
 /* Library base pointer */
 /* Note: Not static so pragma libcall directives can access it */
@@ -654,10 +654,26 @@ BOOL InitTTEngine(void)
 
 /*------------------------------------------------------------------------*/
 
+/* Optional client (Go copy driver) may register a pre-CloseLibrary teardown. */
+static void (*tte_preclose)(void) = NULL;
+
+void TTEngineSetPreClose(void (*fn)(void))
+{
+   tte_preclose = fn;
+}
+
 /* Cleanup ttengine.library support */
 void FreeTTEngine(void)
 {
    JkffFree();
+   /* Drop any client-held fonts/RastPorts while the library is still open.
+    * Freeobject AOM_DEINSTALL also calls Freegocopyfonts; this is belt-and-suspenders
+    * for exit paths that CloseLibrary without a full object teardown. */
+   if(tte_preclose)
+   {
+      tte_preclose();
+      tte_preclose = NULL;
+   }
    if(TTEngineBase)
    {
       if(httpdebug)
@@ -884,6 +900,110 @@ void TTEngineCloseFont(APTR ttfont)
    {
       TT_CloseFont(ttfont);
    }
+}
+
+/*------------------------------------------------------------------------*/
+
+/* Open by family table. weight is CSS-style (400/700); style nonzero = italic. */
+APTR TTEngineOpenFamily(STRPTR *families,LONG size,LONG weight,LONG style)
+{
+   struct TagItem tags[6];
+   LONG fontweight;
+   LONG fontstyle;
+
+   if(!ttengine_available || !TTEngineBase || !families || !families[0])
+   {
+      return NULL;
+   }
+   if(size < 8) size = 8;
+   if(size > 72) size = 72;
+   fontweight = (weight >= 600) ? TT_FontWeight_Bold : TT_FontWeight_Normal;
+   fontstyle = style ? TT_FontStyle_Italic : TT_FontStyle_Regular;
+
+   tags[0].ti_Tag = TT_FamilyTable;
+   tags[0].ti_Data = (ULONG)families;
+   tags[1].ti_Tag = TT_FontSize;
+   tags[1].ti_Data = (ULONG)size;
+   tags[2].ti_Tag = TT_FontWeight;
+   tags[2].ti_Data = (ULONG)fontweight;
+   tags[3].ti_Tag = TT_FontStyle;
+   tags[3].ti_Data = (ULONG)fontstyle;
+   tags[4].ti_Tag = TAG_END;
+   tags[4].ti_Data = 0;
+   return TT_OpenFontA(tags);
+}
+
+/*------------------------------------------------------------------------*/
+
+BOOL TTEngineBindFont(struct RastPort *rp,APTR ttfont,struct Window *win,
+   ULONG encoding,ULONG softstyle)
+{
+   struct TagItem tags[8];
+   int i;
+
+   if(!ttengine_available || !TTEngineBase || !rp || !ttfont)
+   {
+      return FALSE;
+   }
+   if(!TT_SetFont(rp,ttfont))
+   {
+      return FALSE;
+   }
+
+   i = 0;
+   tags[i].ti_Tag = TT_Antialias;
+   tags[i].ti_Data = (ULONG)TT_Antialias_Off;
+   i++;
+   tags[i].ti_Tag = TT_Encoding;
+   tags[i].ti_Data = encoding;
+   i++;
+   tags[i].ti_Tag = TT_Foreground;
+   tags[i].ti_Data = TT_Foreground_UseRastPort;
+   i++;
+   tags[i].ti_Tag = TT_SoftStyle;
+   tags[i].ti_Data = softstyle;
+   i++;
+   if(win)
+   {
+      tags[i].ti_Tag = TT_Window;
+      tags[i].ti_Data = (ULONG)win;
+      i++;
+      if(win->WScreen)
+      {
+         tags[i].ti_Tag = TT_Screen;
+         tags[i].ti_Data = (ULONG)win->WScreen;
+         i++;
+      }
+   }
+   tags[i].ti_Tag = TAG_END;
+   tags[i].ti_Data = 0;
+   TT_SetAttrsA(rp,tags);
+   tte_utf8_byte_strings = (BOOL)(encoding == AWEB_TT_ENCODING_UTF8);
+   return TRUE;
+}
+
+/*------------------------------------------------------------------------*/
+
+ULONG TTEngineGetAscender(struct RastPort *rp)
+{
+   ULONG asc;
+   struct TagItem tags[2];
+
+   asc = 0;
+   if(!ttengine_available || !TTEngineBase || !rp)
+   {
+      return 0;
+   }
+   if(!IsTTEngineFontActive(rp))
+   {
+      return 0;
+   }
+   tags[0].ti_Tag = TT_FontAscender;
+   tags[0].ti_Data = (ULONG)&asc;
+   tags[1].ti_Tag = TAG_END;
+   tags[1].ti_Data = 0;
+   TT_GetAttrsA(rp,tags);
+   return asc;
 }
 
 /*------------------------------------------------------------------------*/

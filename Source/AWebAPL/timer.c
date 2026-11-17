@@ -62,11 +62,17 @@ static void Processtimer(void)
    while(tr=(struct timerequest *)RemHead(&list))
    {  tim=TIMERFROMREQ(tr);
       tim->flags&=~TIMF_IO;
+      AwebLog("timer","fire tim=%p target=%p portbit=%lu shares_taskport=%d",
+         tim,tim->target,
+         timerport?(unsigned long)timerport->mp_SigBit:0UL,
+         0);
       if(tim->target)
-      {  Aupdateattrs(tim->target,tim->maplist,
+      {  AwebLog("timer","block: ENTER Aupdateattrs Ready tim=%p",tim);
+         Aupdateattrs(tim->target,tim->maplist,
             AOBJ_Target,tim,
             AOTIM_Ready,TRUE,
             TAG_END);
+         AwebLog("timer","block: LEAVE Aupdateattrs Ready tim=%p",tim);
       }
    }
 }
@@ -94,8 +100,12 @@ static long Settimer(struct Timer *tim,struct Amset *ams)
    }
    if(waitsecs || waitmicro)
    {  if(tim->flags&TIMF_IO)
-      {  AbortIO(&tim->req);
+      {  AwebLog("timer","abort+rearm tim=%p portbit=%lu",
+            tim,timerport?(unsigned long)timerport->mp_SigBit:0UL);
+         AwebLog("timer","block: ENTER AbortIO/WaitIO tim=%p",tim);
+         AbortIO(&tim->req);
          WaitIO(&tim->req);
+         AwebLog("timer","block: LEAVE AbortIO/WaitIO tim=%p",tim);
          tim->flags&=~TIMF_IO;
       }
       tim->req.tv_secs=waitsecs;
@@ -105,6 +115,10 @@ static long Settimer(struct Timer *tim,struct Amset *ams)
       AddTime(&tim->val,&tim->req.tr_time);
       SendIO(&tim->req);
       tim->flags|=TIMF_IO;
+      AwebLog("timer","arm tim=%p secs=%ld micro=%ld target=%p portbit=%lu sigtask=%p",
+         tim,waitsecs,waitmicro,tim->target,
+         timerport?(unsigned long)timerport->mp_SigBit:0UL,
+         timerport?timerport->mp_SigTask:NULL);
    }
    return 0;
 }
@@ -148,8 +162,12 @@ static long Gettimer(struct Timer *tim,struct Amset *ams)
 
 static void Disposetimer(struct Timer *tim)
 {  if(tim->flags&TIMF_IO)
-   {  AbortIO(&tim->req);
+   {  AwebLog("timer","dispose abort tim=%p portbit=%lu",
+         tim,timerport?(unsigned long)timerport->mp_SigBit:0UL);
+      AwebLog("timer","block: ENTER AbortIO/WaitIO dispose tim=%p",tim);
+      AbortIO(&tim->req);
       WaitIO(&tim->req);
+      AwebLog("timer","block: LEAVE AbortIO/WaitIO dispose tim=%p",tim);
    }
    REMOVE(tim);
    Amethodas(AOTP_OBJECT,tim,AOM_DISPOSE);

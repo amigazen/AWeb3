@@ -30,6 +30,7 @@
 #include "object.h"
 #include "jslib.h"
 #include "xhrjs.h"
+#include "wasmjs.h"
 #include <time.h>
 #include <proto/exec.h>
 #include <proto/dos.h>
@@ -175,42 +176,54 @@ static BOOL Propertylength(struct Varhookdata *vd)
    return result;
 }
 
+/* Shared with Go/QuickJS window.alert — same Syncrequest UI as awebjs. */
+void AwebJsAlert(const char *prompt)
+{  UBYTE *text,*head="JavaScript alert:\n";
+   long l;
+   if(!prompt) return;
+   AwebLog("js","alert: %s",prompt);
+   l=strlen(prompt)+strlen(head)+1;
+   if(text=ALLOCTYPE(UBYTE,l,0))
+   {  strcpy(text,head);
+      strcat(text,prompt);
+      Syncrequest("AWebGo JavaScript alert",text,"_Ok",0);
+      FREE(text);
+      Refreshevents();
+   }
+}
+
+BOOL AwebJsConfirm(const char *prompt)
+{  UBYTE *text,*head="JavaScript confirm:\n";
+   long l;
+   BOOL result=FALSE;
+   if(!prompt) return FALSE;
+   l=strlen(prompt)+strlen(head)+1;
+   if(text=ALLOCTYPE(UBYTE,l,0))
+   {  strcpy(text,head);
+      strcat(text,prompt);
+      result=BOOLVAL(Syncrequest("AWebGo JavaScript confirm",text,"_Ok|_Cancel",0));
+      FREE(text);
+      Refreshevents();
+   }
+   return result;
+}
+
 static void Methodalert(struct Jcontext *jc)
 {  struct Jvar *jv;
-   UBYTE *prompt,*text,*head="JavaScript alert:\n";
-   long l;
+   UBYTE *prompt;
    if(jv=Jfargument(jc,0))
    {  prompt=Jtostring(jc,jv);
-      if(prompt)
-      {  l=strlen(prompt)+strlen(head)+1;
-         if(text=ALLOCTYPE(UBYTE,l,0))
-         {  strcpy(text,head);
-            strcat(text,prompt);
-            Syncrequest("AWeb JavaScript alert",text,"_Ok",0);
-            FREE(text);
-            Refreshevents();
-         }
-      }
+      if(prompt) AwebJsAlert(prompt);
    }
 }
 
 static void Methodconfirm(struct Jcontext *jc)
 {  struct Jvar *jv;
-   UBYTE *prompt,*text,*head="JavaScript confirm:\n";
-   long l;
+   UBYTE *prompt;
    BOOL result=FALSE;
    if(jv=Jfargument(jc,0))
    {  prompt=Jtostring(jc,jv);
-      if(prompt)
-      {  l=strlen(prompt)+strlen(head)+1;
-         if(text=ALLOCTYPE(UBYTE,l,0))
-         {  strcpy(text,head);
-            strcat(text,prompt);
-            result=BOOLVAL(Syncrequest("AWeb JavaScript confirm",text,"_Ok|_Cancel",0));
-            FREE(text);
-            Refreshevents();
-         }
-      }
+      if(prompt) result=AwebJsConfirm(prompt);
    }
    Jasgboolean(jc,NULL,result);
 }
@@ -862,7 +875,7 @@ long Jsetupframe(struct Frame *fr,struct Amjsetup *amj)
    {
       return 0;
    }
-   if(prefs.browser.dojs && Openjslib())
+   if(prefs.browser.dojs==DOJS_AWEBJS && Openjslib())
    {  Jallowgc(amj->jc,FALSE);
       if(!fr->jobject)
       {  fr->jobject=Newjobject(amj->jc);
@@ -1044,6 +1057,12 @@ long Jsetupframe(struct Frame *fr,struct Amjsetup *amj)
          {  Addxhrconstructor(amj->jc,fr->jobject);
             fr->flags|=FRMF_JSXHRCTR;
          }
+#ifdef AWEB4
+         if(!(fr->flags&FRMF_JSWASMCTR))
+         {  Addwasmjs(amj->jc,fr->jobject);
+            fr->flags|=FRMF_JSWASMCTR;
+         }
+#endif
          if(jv=Jproperty(amj->jc,fr->jobject,"navigator"))
          {  Setjproperty(jv,JPROPHOOK_READONLY,NULL);
             Jasgobject(amj->jc,jv,(struct Jobject *)Agetattr(Aweb(),AOAPP_Jnavigator));
@@ -1080,7 +1099,7 @@ void Clearjframe(struct Frame *fr)
    static UBYTE *except[]={ "closed", "opener", NULL };
    if(fr->jobject)
    {  Clearjobject(fr->jobject,except);
-      fr->flags&=~(FRMF_JSIMAGECTR|FRMF_JSOPTIONCTR|FRMF_JSXHRCTR);
+      fr->flags&=~(FRMF_JSIMAGECTR|FRMF_JSOPTIONCTR|FRMF_JSXHRCTR|FRMF_JSWASMCTR);
    }
    if(fr->jframes)
    {  Disposejobject(fr->jframes);
@@ -1094,7 +1113,7 @@ void Clearjframe(struct Frame *fr)
  * Jsetupdocument() only restores the document tree; re-run frame JSETUP before any script. */
 void Rebindwindowjs(struct Frame *fr)
 {  struct Jcontext *jc;
-   if(!fr || !prefs.browser.dojs || !Openjslib())
+   if(!fr || prefs.browser.dojs!=DOJS_AWEBJS || !Openjslib())
    {
       return;
    }
@@ -1156,7 +1175,7 @@ BOOL Runjavascriptwith(struct Frame *fr,UBYTE *script,struct Jobject **jthisp,
    long slen;
    long k;
    UBYTE c;
-   if(fr && script && prefs.browser.dojs && Openjslib())
+   if(fr && script && prefs.browser.dojs==DOJS_AWEBJS && Openjslib())
    {  fr=Bodyframe(fr);
       if(!fr)
       {  return FALSE;
@@ -1171,8 +1190,11 @@ BOOL Runjavascriptwith(struct Frame *fr,UBYTE *script,struct Jobject **jthisp,
       }
       if(!jc) jc=(struct Jcontext *)Agetattr(Aweb(),AOAPP_Jcontext);
       if(jc) Jsetfeedback(jc,Feedback);
-      /* Caller passed &element->jobject (e.g. awebonclick): do not substitute window
-       * when *jthisp is still NULL after Ajsetup(copy) above — that breaks this.onclick. */
+      /* Caller passed &element->jobject (e.g. awebonclick).  Do not substitute the
+       * window object when *jthisp is still NULL — that makes this.onclick resolve
+       * on the wrong object.  Returning FALSE here also cancelled the default
+       * action (form submit, checkbox toggle) for Go-path controls that have no
+       * Jsetup yet, so Google Search never navigated.  Allow the default instead. */
       if(jthisp)
       {
          if(*jthisp)
@@ -1181,7 +1203,7 @@ BOOL Runjavascriptwith(struct Frame *fr,UBYTE *script,struct Jobject **jthisp,
          }
          else
          {
-            return FALSE;
+            return TRUE;
          }
       }
       else if(fr && fr->jobject)
@@ -1223,7 +1245,6 @@ BOOL Runjavascriptwith(struct Frame *fr,UBYTE *script,struct Jobject **jthisp,
          }
          animon=Setanimgads(TRUE);
          jerr=(prefs.browser.jserrors?JERRORS_ON:JERRORS_OFF);
-         if(prefs.browser.dojs==DOJS_ALL) jerr=JERRORS_CONTINUE;
          Jerrors(jc,prefs.browser.jserrors,jerr,prefs.browser.jswatch);
 #ifndef DEMOVERSION
          Jdebug(jc,Agetattr(fr->win,AOWIN_Jsdebug));

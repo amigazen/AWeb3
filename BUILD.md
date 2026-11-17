@@ -165,7 +165,9 @@ smake aweblib/print.aweblib
 smake aweblib/startup.aweblib
 ```
 
-This creates binaries called AWeb, AWebCfg and AWebJS in the AWebAPL folder, as well as all the aweblib plugins
+This creates binaries called AWeb, AWebCfg and AWebJS in the AWebAPL folder, as well as all the aweblib plugins.
+
+On the AWebGo branch, `smake aweb` always builds with `DEFINE=AWEB4` (amihttp HTTP stack, modern toolbar, Go document engine, optional Wasm façade). `smake aweb4` is an alias for the same `AWeb` binary.
 
 The smakefile is not quite configured correctly to ensure that only changed files get rebuilt. This can be exacerbated if using an emulator where host filesystem timestamps change on access rather than write. So it is sometimes more convenient to just make the objects you know have changed, and then relink the aweb binary, like this:
 

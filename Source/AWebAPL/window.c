@@ -238,7 +238,7 @@ static void Setmenus(struct Awindow *win,struct NewMenu *nmenus)
       Checkmenu(nm,prefs.browser.dobgsound);
 }
 
-/* Screen title: "AWeb <ver>  chip <n> other <n> used <n>  scheme://authority  a/q  port".
+/* Screen title: "AWebGo <ver>  chip <n> other <n> used <n>  scheme://authority  a/q  port".
  * Two spaces between major sections; labels keep a space before the size (chip 2MB …).
  * Numbers use FormatString %lD (locale conventions including digit grouping), not %ld.
  * exec.library V50+ (AmigaOS 4): chip RAM token omitted — OS4 has no separate CHIP concept.
@@ -321,7 +321,7 @@ static void Docurlorigin(struct Awindow *win,UBYTE *buf,long bufsize)
    }
 }
 
-/* Build screen title: AWeb + version, memory, URL origin, connections, ARexx port. */
+/* Build screen title: AWebGo + version, memory, URL origin, connections, ARexx port. */
 static UBYTE *Makescreentitle(struct Awindow *win)
 {  ULONG freechip,freefast;
    long netactive;
@@ -338,16 +338,12 @@ static UBYTE *Makescreentitle(struct Awindow *win)
 
    if(!win) return NULL;
    screentitlebuf[0]='\0';
-#ifdef AWEB4
-   strcpy((char *)screentitlebuf,"AWeb 4");
-#else
    if(awebversion && awebversion[0])
-   {  sprintf((char *)screentitlebuf,"AWeb %s",awebversion);
+   {  sprintf((char *)screentitlebuf,"AWebGo %s",awebversion);
    }
    else
-   {  strcpy((char *)screentitlebuf,"AWeb");
+   {  strcpy((char *)screentitlebuf,"AWebGo");
    }
-#endif
 
    freechip=0;
    freefast=AvailMem(MEMF_FAST);
@@ -422,9 +418,14 @@ static void Settitle(struct Awindow *win,UBYTE *title)
 /* Enable or disable the history gadgets and menu items */
 static void Sethisgadgets(struct Awindow *win)
 {  void *prev,*next;
+   extern BOOL httpdebug;
    if(win && win->window)
    {  prev=(void *)Agetattr(win->hiswhis,AOWHS_Previous);
       next=(void *)Agetattr(win->hiswhis,AOWHS_Next);
+      if(httpdebug)
+      {  AwebLog("nav", "Sethisgadgets hiswhis=%p prev=%p next=%p back_disabled=%ld",
+            win->hiswhis,prev,next,(long)!prev);
+      }
       if(win->backgad)
       {  Setgadgetattrs(win->backgad,win->window,NULL,
             GA_Disabled,!prev,
@@ -824,8 +825,8 @@ static void *BuildClassicLayout(struct Awindow *win,struct DrawInfo *dri,UBYTE *
    EndMember;
 }
 
-/* Build modern Chrome-like layout: back, forward, reload, urlgad, activity
- * indicator (boingball/LED), securegad, addhot */
+/* Build modern Chrome-like layout: back, forward, reload, securegad, urlgad,
+ * addhot, activity indicator (boingball/LED) */
 static void *BuildModernLayout(struct Awindow *win,struct DrawInfo *dri,UBYTE *urlname)
 {  void *layout;
    /* Validate required images exist before building layout */
@@ -871,6 +872,16 @@ static void *BuildModernLayout(struct Awindow *win,struct DrawInfo *dri,UBYTE *u
          REACTION_SpecialPens,&win->capens,
       EndMember,
       CHILD_WeightedWidth,0,
+/* #ifndef DEMOVERSION */
+      /* Padlock sits immediately left of the URL string gadget. */
+      StartMember,win->securegad=ButtonObject,
+         GA_Image,win->unsecureimg,
+         GA_ReadOnly,TRUE,
+         BUTTON_BevelStyle,BVS_NONE,
+         REACTION_SpecialPens,&win->capens,
+      EndMember,
+      CHILD_WeightedWidth,0,
+/*#endif DEMOVERSION */
       StartMember,win->urlgad=StringObject,
          GA_ID,GID_URL,
          GA_RelVerify,TRUE,
@@ -883,20 +894,6 @@ static void *BuildModernLayout(struct Awindow *win,struct DrawInfo *dri,UBYTE *u
          REACTION_SpecialPens,&win->capens,
       EndMember,
       CHILD_WeightedWidth,1,
-      /* Activity indicator (boingball.image when available, otherwise the
-       * classic progress LEDs) sits immediately to the right of the URL
-       * string gadget. Fixed width so it doesn't steal space from the URL. */
-      StartMember,win->ledgad=Animgadget(Aweb(),&win->capens),
-      CHILD_WeightedWidth,0,
-/* #ifndef DEMOVERSION */
-      StartMember,win->securegad=ButtonObject,
-         GA_Image,win->unsecureimg,
-         GA_ReadOnly,TRUE,
-         BUTTON_BevelStyle,BVS_NONE,
-         REACTION_SpecialPens,&win->capens,
-      EndMember,
-      CHILD_WeightedWidth,0,
-/*#endif DEMOVERSION */
       StartMember,win->addhotgad=ButtonObject,
          GA_Image,win->addhotimg,
          GA_ID,GID_NAV+3,
@@ -905,6 +902,11 @@ static void *BuildModernLayout(struct Awindow *win,struct DrawInfo *dri,UBYTE *u
          BUTTON_BevelStyle,BVS_NONE,
          REACTION_SpecialPens,&win->capens,
       EndMember,
+      CHILD_WeightedWidth,0,
+      /* Activity indicator (boingball.image when available, otherwise the
+       * classic progress LEDs) sits at the far right of the toolbar row.
+       * Fixed width so it doesn't steal space from the URL. */
+      StartMember,win->ledgad=Animgadget(Aweb(),&win->capens),
       CHILD_WeightedWidth,0,
    EndMember;
    if(!layout) return NULL;
@@ -1657,6 +1659,16 @@ static long Setwindow(struct Awindow *win,struct Amset *ams)
             if(!win->window) SETFLAG(win->flags,WINF_NOPROXY,tag->ti_Data);
             break;
          case AOBJ_Winhis:
+            /* Nested iframe attach used to push NULL here and erase the
+             * back stack.  Refuse a NULL overwrite while a history entry
+             * is live — teardown disposes the window instead. */
+            if(!tag->ti_Data && (win->whis || win->hiswhis))
+            {  if(httpdebug)
+                  AwebLog("nav",
+                     "AOBJ_Winhis NULL ignored (whis=%p hiswhis=%p)",
+                     win->whis,win->hiswhis);
+               break;
+            }
             win->whis=(void *)tag->ti_Data;
             win->hiswhis=(void *)tag->ti_Data;
             Sethisgadgets(win);

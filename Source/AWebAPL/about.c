@@ -640,6 +640,28 @@ static void FontdiagBuildHtml(UBYTE *buf, long maxlen)
    *wp = '\0';
 }
 
+/*
+ * Classic three-column home stays for viewports over 600px (typical 640x480
+ * Amiga window).  Below that, only td.col cells stack — never nested bevel
+ * table cells (that smashed the layout before).
+ */
+static const char about_css[] =
+   ".mq-wide,.mq-narrow{margin:8px 10px;padding:6px 8px;border:1px solid #888888;"
+   "background:#E5E5E5;font-family:sans-serif;font-size:small;}"
+   ".mq-narrow{display:none;background:#FFE8CC;border-color:#CC6600;}"
+   "@media (max-width:600px){"
+   ".mq-wide{display:none;}"
+   ".mq-narrow{display:block;}"
+   "table.cols td.col{display:block;width:100% !important;}"
+   "}";
+
+/* Banner flips at the same 600px breakpoint as the home columns. */
+#define ABOUT_MQ_BANNER \
+   "<div class=\"mq-wide\"><strong>CSS @media:</strong> viewport over 600px " \
+   "&mdash; three-column home layout. Narrow below 600px to stack columns.</div>" \
+   "<div class=\"mq-narrow\"><strong>CSS @media:</strong> viewport 600px or narrower " \
+   "&mdash; columns stack. AWebGo applied the media query.</div>"
+
 /* Generate HTML content for about: pages */
 static UBYTE *GenerateAboutPage(UBYTE *url)
 {  UBYTE *html = NULL;
@@ -814,19 +836,22 @@ static UBYTE *GenerateAboutPage(UBYTE *url)
          html_len = sprintf(html,
                "<html><head>"
                "<meta http-equiv=\"Content-Type\" content=\"text/html; charset=utf-8\">"
-               "<title>AWeb Fonts</title></head>"
+               "<title>AWebGo Fonts</title>"
+               "<style>%s</style>"
+               "</head>"
                "<body bgcolor=\"#AAAAAA\" text=\"#000000\">"
                "<table width=\"100%%\" cellpadding=\"5\" cellspacing=\"0\" border=\"0\">"
                "<tr><td align=\"center\">"
-               "<img width=\"192\" height=\"93\" src=\"file:///AWeb:Docs/aweb.iff\" alt=\"AWeb\" align=\"center\">"
+               "<img width=\"192\" height=\"93\" src=\"file:///AWeb:Docs/aweb.iff\" alt=\"AWebGo\" align=\"center\">"
                "<br>"
                "<font face=\"serif\" size=\"+2\" color=\"#CC0000\"><i>The Amiga Web Browser</i></font>"
                "</td></tr>"
                "</table>"
+               ABOUT_MQ_BANNER
                "<br clear=\"all\">"
-               "<h1 id=\"top\">Fonts in AWeb</h1>"
-               "<p>Use this <code>about:fonts</code> page to inspect how AWeb maps web font families, Browser preferences, and installed fonts together to render text on this Amiga.</p>"
-               "<p>Since AWeb 3.6, AWeb will automatically choose the best font matches available on the system corresponding to standard web font families.</p>"
+               "<h1 id=\"top\">Fonts in AWebGo</h1>"
+               "<p>Use this <code>about:fonts</code> page to inspect how AWebGo maps web font families, Browser preferences, and installed fonts together to render text on this Amiga.</p>"
+               "<p>AWebGo automatically chooses the best font matches available on the system corresponding to standard web font families.</p>"
                "<ul>"
                "<li><a href=\"#safe\">Web safe font families</a></li>"
                "<li><a href=\"#mapping\">Font family mapping</a></li>"
@@ -948,7 +973,7 @@ static UBYTE *GenerateAboutPage(UBYTE *url)
                "<li><strong>Chiyo-ni</strong> (1703-1775): \"Morning glory! the well bucket-entangled, I ask for water.\"</li>"
                "<li><strong>Masaoka Shiki</strong> (1867-1902): \"After the storm the moon's brightness on the green pines.\"</li>"
                "</ul>"
-               "</body></html>",fontdiag,glyphsec);
+               "</body></html>",about_css,fontdiag,glyphsec);
          if(html_len >= len) html[len-1] = '\0';
          if(fontdiag_heap)
             Freemem(fontdiag);
@@ -966,28 +991,32 @@ static UBYTE *GenerateAboutPage(UBYTE *url)
    
    /* Check for about:home */
    if(STRNIEQUAL(page,"home",4) && (page[4]=='\0' || page[4]==' ' || page[4]=='\t'))
-   {  /* about:home - default home page */
-      len = 3072;
+   {  /* about:home — AWeb3 three-column table layout; @media only flips banner */
+      len = 4096;
       html = ALLOCTYPE(UBYTE,len,MEMF_PUBLIC);
       if(html)
       {  html_len = sprintf(html,
-               "<html><head><title>AWeb Home</title></head>"
+               "<html><head>"
+               "<title>AWebGo Home</title>"
+               "<style>%s</style>"
+               "</head>"
                "<body bgcolor=\"#AAAAAA\" text=\"#000000\" link=\"#0000CC\" vlink=\"#551A8B\" topmargin=\"0\" leftmargin=\"0\">"
                "<table width=\"100%%\" cellpadding=\"5\" cellspacing=\"0\" border=\"0\">"
                "<tr><td align=\"center\">"
-               "<img width=\"192\" height=\"93\" src=\"file:///AWeb:Docs/aweb.iff\" alt=\"AWeb\" align=\"center\">"
+               "<img width=\"192\" height=\"93\" src=\"file:///AWeb:Docs/aweb.iff\" alt=\"AWebGo\" align=\"center\">"
                "<br>"
                "<font size=\"+2\" color=\"#CC0000\"><i>The Amiga Web Browser</i></font>"
                "</td></tr>"
                "</table>"
+               ABOUT_MQ_BANNER
                "<hr>"
-               "<table width=\"100%%\" cellpadding=\"5\" cellspacing=\"10\" border=\"0\">"
+               "<table class=\"cols\" width=\"100%%\" cellpadding=\"5\" cellspacing=\"10\" border=\"0\">"
                "<tr valign=\"top\">"
-               "<td width=\"33%%\" align=\"left\">"
+               "<td class=\"col\" width=\"33%%\" align=\"left\">"
                "<table width=\"100%%\" cellpadding=\"5\" cellspacing=\"0\" border=\"1\" bordercolorlight=\"#FFFFFF\" bordercolordark=\"#888888\" bgcolor=\"#E5E5E5\">"
                "<tr><td>"
                "<font face=\"sans-serif\" size=\"-1\">"
-               "<strong>AWeb Links</strong><br>"
+               "<strong>AWebGo Links</strong><br>"
                "&bull; <a href=\"file:///AWeb:Docs/aweb.html\">Documentation</a><br>"
                "&bull; <a href=\"x-aweb:hotlist\">Hotlist</a><br>"
                "&bull; <a href=\"about:version\">Version</a><br>"
@@ -997,30 +1026,31 @@ static UBYTE *GenerateAboutPage(UBYTE *url)
                "</td></tr>"
                "</table>"
                "</td>"
-               "<td width=\"34%%\" align=\"center\">"
+               "<td class=\"col\" width=\"34%%\" align=\"center\">"
                "<font size=\"-1\" face=\"sans-serif\" color=\"#000000\"><strong>Search</strong></font><br>"
                "<font size=\"-2\" face=\"sans-serif\" color=\"#333333\">powered by BoingSearch.com</font><br>"
                "<form method=\"get\" action=\"http://www.boingsearch.com/\">"
                "<br>"
-               "<input type=\"text\" name=\"q\" size=\"25\"><br>"
+               "<input type=\"text\" name=\"q\" size=\"20\"><br>"
                "<input type=\"submit\" value=\"Search\">"
                "</form>"
                "</td>"
-               "<td width=\"33%%\" align=\"right\">"
+               "<td class=\"col\" width=\"33%%\" align=\"right\">"
                "<table width=\"100%%\" cellpadding=\"5\" cellspacing=\"0\" border=\"1\" bordercolorlight=\"#FFFFFF\" bordercolordark=\"#888888\" bgcolor=\"#E5E5E5\">"
                "<tr><td>"
                "<font face=\"sans-serif\" size=\"-1\">"
                "<strong>WWW Links</strong><br>"
                "&bull; <a href=\"https://www.amiga.com/\">Amiga.com</a><br>"
                "&bull; <a href=\"http://www.aminet.net/\">Aminet</a><br>"
-               "&bull; <a href=\"http://www.amigazen.com/aweb/\">AWeb Home</a>"
+               "&bull; <a href=\"http://www.amigazen.com/aweb/\">AWebGo Home</a>"
                "</font>"
                "</td></tr>"
                "</table>"
                "</td>"
                "</tr>"
                "</table>"
-               "</body></html>");
+               "</body></html>",
+               about_css);
          if(html_len >= len) html[len-1] = '\0';
       }
       return html;
@@ -1068,21 +1098,26 @@ static UBYTE *GenerateAboutPage(UBYTE *url)
       if(html)
       {  html_ptr = html;
          html_used = sprintf(html_ptr,
-               "<html><head><title>AWeb Plugins</title></head>"
+               "<html><head>"
+               "<title>AWebGo Plugins</title>"
+               "<style>%s</style>"
+               "</head>"
                "<body bgcolor=\"#AAAAAA\" text=\"#000000\">"
                "<table width=\"100%%\" cellpadding=\"5\" cellspacing=\"0\" border=\"0\">"
                "<tr><td align=\"center\">"
-               "<img width=\"192\" height=\"93\" src=\"file:///AWeb:Docs/aweb.iff\" alt=\"AWeb\" align=\"center\">"
+               "<img width=\"192\" height=\"93\" src=\"file:///AWeb:Docs/aweb.iff\" alt=\"AWebGo\" align=\"center\">"
                "<br>"
                "<font face=\"serif\" size=\"+2\" color=\"#CC0000\"><i>The Amiga Web Browser</i></font>"
                "</td></tr>"
                "</table>"
+               ABOUT_MQ_BANNER
                "<br clear=\"all\">"
                "<hr>"
                "<h2>Loaded AWebPlugins</h2>"
-               "<p>AWebPlugins are external plugin modules that extend AWeb's functionality.</p>"
+               "<p>AWebPlugins are external plugin modules that extend AWebGo's functionality.</p>"
                "<table width=\"100%%\" cellpadding=\"10\" cellspacing=\"0\" border=\"1\" bordercolor=\"#CCCCCC\">"
-               "<tr bgcolor=\"#E5E5E5\"><td><strong>Plugin Name</strong></td><td><strong>Version</strong></td><td><strong>Revision</strong></td><td><strong>ID String</strong></td></tr>");
+               "<tr bgcolor=\"#E5E5E5\"><td><strong>Plugin Name</strong></td><td><strong>Version</strong></td><td><strong>Revision</strong></td><td><strong>ID String</strong></td></tr>",
+               about_css);
          html_ptr += html_used;
          html_used = len - (html_ptr - html);
          
@@ -1179,19 +1214,23 @@ static UBYTE *GenerateAboutPage(UBYTE *url)
    
    /* Default about page with technical information */
    /* Calculate required buffer size */
-   len = 8192;  /* Buffer for technical info, standards, licenses, and plugin acknowledgements */
+   len = 10240;  /* Buffer for technical info, standards, licenses, and plugin acknowledgements */
    html = ALLOCTYPE(UBYTE,len,MEMF_PUBLIC);
    if(html)
       {  html_len = sprintf(html,
-            "<html><head><title>About AWeb</title></head>"
+            "<html><head>"
+            "<title>About AWebGo</title>"
+            "<style>%s</style>"
+            "</head>"
             "<body bgcolor=\"#AAAAAA\" text=\"#000000\">"
             "<table align=\"center\" width=\"90%%\">"
             "<tr><td align=\"center\">"
-            "<img width=\"192\" height=\"93\" src=\"file:///AWeb:Docs/aweb.iff\" alt=\"AWeb\" align=\"center\">"
+            "<img width=\"192\" height=\"93\" src=\"file:///AWeb:Docs/aweb.iff\" alt=\"AWebGo\" align=\"center\">"
             "<br>"
             "<font size=\"+2\" color=\"#cc0000\"><i>The Amiga Web Browser</i></font>"
             "</td></tr>"
             "</table>"
+            ABOUT_MQ_BANNER
             "<br clear=\"all\">"
             "<hr>"
             "<p align=\"center\"><strong>%s %s</strong><br>"
@@ -1219,9 +1258,9 @@ static UBYTE *GenerateAboutPage(UBYTE *url)
             "</ul>"
             "<hr>"
             "<h2>License</h2>"
-            "<p>AWeb is distributed under the <strong>AWeb Public License Version 1.0</strong>.</p>"
+            "<p>AWebGo is distributed under the <strong>AWeb Public License Version 1.0</strong>.</p>"
             "<p>Copyright &copy; 2002 Yvon Rozijn. All rights reserved.<br>"
-            "AWeb 3.6 Changes Copyright &copy; 2026 amigazen project</p>"
+            "AWebGo Changes Copyright &copy; 2026 amigazen project</p>"
             "<p>This program is free software; you can redistribute it and/or modify "
             "it under the terms of the AWeb Public License as included in this distribution.</p>"
             "<p>This software is provided \"as is\". No warranties are made, either "
@@ -1320,10 +1359,10 @@ static UBYTE *GenerateAboutPage(UBYTE *url)
             "supersede any condition above with which it is incompatible.</li>"
             "</ol>"
             "<hr>"
-            "<p><strong>AWeb</strong> <font color=\"#cc0000\"><i>The Amiga Web Browser</i></font></p>"
-            "<p>Copyright &copy; 2002 Yvon Rozijn. &nbsp; AWeb 3.6 Changes Copyright &copy; 2025-2026 amigazen project</p>"
+            "<p><strong>AWebGo</strong> <font color=\"#cc0000\"><i>The Amiga Web Browser</i></font></p>"
+            "<p>Copyright &copy; 2002 Yvon Rozijn. &nbsp; AWebGo Changes Copyright &copy; 2025-2026 amigazen project</p>"
             "</body></html>",
-            about_str,version_str);
+            about_css,about_str,version_str);
       
       /* Ensure null termination */
       if(html_len >= len) html[len-1] = '\0';

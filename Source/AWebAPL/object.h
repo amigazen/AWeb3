@@ -183,6 +183,14 @@ struct Aobject
 /* Document external source fragment (script, style) */
 #define AOTP_DOCEXT        0x66  /* Document extension */
 
+/* Go document engine (AWebGo): alternate HTML source/copy drivers */
+#define AOTP_GOSOURCE    0x67  /* Go HTML source buffer */
+#define AOTP_GOCOPY      0x68  /* Go HTML layout/paint driver */
+
+/* Mediatypes picture path (AWebGo): imgsource for session-probed MIMEs */
+#define AOTP_MTIMGSOURCE 0x69  /* pictures via mediatypes.library */
+#define AOTP_MTPNGSOURCE AOTP_MTIMGSOURCE  /* historical alias */
+
 /* Driver interfaces */
 #define AOTP_SOURCEDRIVER  0x71  /* General source driver */
 #define AOTP_COPYDRIVER    0x72  /* General copy driver */

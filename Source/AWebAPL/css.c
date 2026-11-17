@@ -45,6 +45,11 @@
  * scans the full list per node. Truncate for stability; styling is best-effort. */
 #define CSS_SHEET_MAX_RULES 4096L
 #define CSS_ELEMENT_MAX_MATCH_NODES 512L
+/* Legacy ParseCSS of The Register's ~572KB main.css while the HTML stream is
+ * still open locked the whole machine (full-tree reapply × many sheets).
+ * Cap what the APL stylesheet merger will even open; the Go engine still
+ * sees the bytes through gocopy's stylesheet gate. */
+#define CSS_MERGE_MAX_BYTES 65536L
 
 /* Minimal Body structure to access contents.first (full definition in body.c) */
 /* LIST(Element) expands to: struct { struct Element *first; struct Element *tail; struct Element *last; } */
@@ -122,13 +127,34 @@ void MarkDocCssDirty(struct Document *doc)
 }
 
 void ApplyDocCssIfReady(struct Document *doc)
-{  if(!doc) return;
+{  BOOL html_eof;
+   extern BOOL httpdebug;
+
+   if(!doc) return;
    if(!doc->cssstylesheet) return;
    if(!doc->body) return;
    if(!doc->frame) return;
    if(doc->cssappliedserial == doc->cssserial) return;
    ApplyCSSToLinkColors(doc);
    ApplyCSSToBody(doc,doc->body,NULL,NULL,"BODY");
+
+   /* While HTML is still arriving, each stylesheet merge used to walk the
+    * whole tree.  On theregister.com that meant a growing DOM × many sheets
+    * × a 572KB parse, and the Amiga locked up.  New nodes still pick up CSS
+    * in Addelement; one full reapply runs after source EOF. */
+   html_eof=FALSE;
+   if(doc->source
+      && (doc->source->flags&DOSF_EOF)
+      && !(doc->source->flags&DOSF_JSOPEN))
+   {  html_eof=TRUE;
+   }
+   if(!html_eof)
+   {  if(httpdebug)
+         AwebLog("css", "ApplyDocCssIfReady: deferring full tree reapply until HTML EOF (serial=%lu)",
+                (ULONG)doc->cssserial);
+      return;
+   }
+
    ReapplyCSSToAllElements(doc);
    if(doc->win && doc->frame)
    {  Registerdoccolors(doc);
@@ -218,14 +244,26 @@ void MergeCSSStylesheet(struct Document *doc,UBYTE *css)
    struct CSSSelector *sel;
    long ruleCount;
    long existingCount;
+   long nbytes;
    UBYTE stmsg[STATUSBUFSIZE];
    
    if(!doc || !css) return;
+
+   /* Bound the scan before ParseCSS/strlen: a multi-hundred-KB modern sheet
+    * costs seconds on 680x0 and yields almost no legacy rules. */
+   for(nbytes=0;nbytes<CSS_MERGE_MAX_BYTES && css[nbytes];nbytes++)
+      ;
+   if(css[nbytes]!='\0')
+   {  if(httpdebug)
+         AwebLog("css", "MergeCSSStylesheet: skipping oversized stylesheet (>%ld bytes)",
+                (long)CSS_MERGE_MAX_BYTES);
+      return;
+   }
    
    if(httpdebug)
       AwebLog("css", "MergeCSSStylesheet: Starting merge");
-   /* Parse the new CSS */
-   newSheet = ParseCSS(doc,css,-1);
+   /* Parse the new CSS (known length avoids an unbounded strlen). */
+   newSheet = ParseCSS(doc,css,nbytes);
    if(!newSheet)
    {  css_debug_printf("MergeCSSStylesheet: ERROR - ParseCSS failed\n");
       return;
@@ -526,7 +564,7 @@ static struct CSSStylesheet* ParseCSS(struct Document *doc,UBYTE *css,long cssBo
                   url = Findurl(doc->base, importUrl, 0);
                   if(url)
                   {  /* Try to load external CSS */
-                     extcss = Finddocext(doc, url, FALSE);
+                     extcss = Finddocextprio(doc, url, FALSE, AUMLF_CSS);
                      if(extcss && extcss != (UBYTE *)~0)
                      {  /* CSS loaded synchronously: splice into this ParseCSS's `sheet`.
                          * Do not use MergeCSSStylesheet — it sets doc->cssstylesheet while

@@ -45,8 +45,8 @@
 #define AOFCH_Authorize    (AOFCH_Dummy+6)
    /* (struct Authorize *) Set new authorize details after user authorization. */
 
-#define AOFCH_Cancel       (AOFCH_Dummy+7)
-   /* (BOOL) Cancel this fetch. */
+#define AOFCH_Cancel       (AOFCH_Dummy+7)  /* SET,GET */
+   /* (BOOL) SET: cancel this fetch. GET: TRUE if already cancelled. */
 
 #define AOFCH_Postmsg      (AOFCH_Dummy+8)   /* NEW,SET,GET */
    /* (UBYTE *) Data to POST */

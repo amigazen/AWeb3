@@ -194,6 +194,10 @@
 #define AOURL_Viewsource   (AOURL_Dummy+137)
    /* (BOOL) This URL was loaded via view-source: scheme - render as plain text */
 
+#define AOURL_Retarget     (AOURL_Dummy+138)
+   /* (UBYTE *) Final URL after redirects absorbed inside the fetch (no refetch).
+    * Updates movedto / Activeurl so relative resolution matches the Location. */
+
 #define AOURL_    (AOURL_Dummy+)
 #define AOURL_    (AOURL_Dummy+)
 
@@ -249,6 +253,8 @@ struct Aumload
 #define AUMLF_MULTIPART    0x00000800  /* The postmsg message is actually a Multipartdata
                                         * header, not plain text. */
 #define AUMLF_DOCEXT       0x00001000  /* Want this as a document extension */
+#define AUMLF_CSS          0x00002000  /* Stylesheet — high fetch-queue priority */
+#define AUMLF_SCRIPT       0x00004000  /* Script — above images in the fetch queue */
 
 
 /* AUM_SPECIAL */
@@ -326,5 +332,22 @@ extern BOOL Issamehost(void *url1,void *url2);
 /* Message wrappers */
 extern long Auload(void *url,ULONG flags,void *referer,UBYTE *postmsg,void *frame);
 extern long Auspecial(void *url,ULONG type);
+
+/* Document-extension (CSS/script) fetch helpers that do not need a Document.
+ * On completion, Assurendocext marks the frame (AOBJ_Changedchild,copy) so
+ * layout runs later — never re-enter Relayout from inside SRCUPDATE. */
+extern UBYTE *Peekdocext(void *url);
+/* Like Peekdocext, but also returns the usable byte length (no strlen). */
+extern UBYTE *Peekdocextlen(void *url,ULONG *out_len);
+/* Statedocext() results */
+#define DOCEXT_PENDING 0
+#define DOCEXT_READY   1
+#define DOCEXT_FAILED  2
+extern long Statedocext(void *url);
+extern void Assurendocext(void *url,void *referer,void *frame,void *copy);
+extern void Remextwaiter(void *copy);
+/* Drop the DOCEXT body after a huge stylesheet is skipped so ~500KB+
+ * does not stay pinned for the rest of the session. */
+extern void Releasedocextbuf(void *url);
 
 #endif

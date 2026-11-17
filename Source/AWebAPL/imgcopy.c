@@ -113,9 +113,9 @@ static void Newbitmap(struct Imgcopy *img)
             if(GetBitMapAttr(img->bitmap,BMA_FLAGS)&BMF_STANDARD)
             {  memfchip=MEMF_CHIP;
             }
-            sbm.BytesPerRow=GetBitMapAttr(img->source->bitmap,BMA_WIDTH)/8;
+            sbm.BytesPerRow=RASSIZE(GetBitMapAttr(img->source->bitmap,BMA_WIDTH),1);
             sbm.Rows=GetBitMapAttr(img->source->bitmap,BMA_HEIGHT);
-            dbm.BytesPerRow=GetBitMapAttr(img->bitmap,BMA_WIDTH)/8;
+            dbm.BytesPerRow=RASSIZE(GetBitMapAttr(img->bitmap,BMA_WIDTH),1);
             dbm.Rows=GetBitMapAttr(img->bitmap,BMA_HEIGHT);
 
             if(sbm.BytesPerRow && dbm.BytesPerRow)
@@ -242,14 +242,14 @@ static long Renderimgcopy(struct Imgcopy *img,struct Amrender *amr)
                            int memfchip=0;
                            ULONG mbytes;
                            if(GetBitMapAttr(tbm,BMA_FLAGS)&BMF_STANDARD) memfchip=MEMF_CHIP;
-                           mbytes=(ULONG)(GetBitMapAttr(tbm,BMA_WIDTH)/8)*(ULONG)h;
+                           mbytes=(ULONG)(RASSIZE(GetBitMapAttr(tbm,BMA_WIDTH),1))*(ULONG)h;
                            tmask=(UBYTE *)Allocmem((long)mbytes,memfchip|MEMF_CLEAR);
                            if(tmask)
-                           {  sbm.BytesPerRow=GetBitMapAttr(img->source->bitmap,BMA_WIDTH)/8;
+                           {  sbm.BytesPerRow=RASSIZE(GetBitMapAttr(img->source->bitmap,BMA_WIDTH),1);
                               sbm.Rows=GetBitMapAttr(img->source->bitmap,BMA_HEIGHT);
                               sbm.Depth=1;
                               sbm.Planes[0]=img->source->mask;
-                              dbm.BytesPerRow=GetBitMapAttr(tbm,BMA_WIDTH)/8;
+                              dbm.BytesPerRow=RASSIZE(GetBitMapAttr(tbm,BMA_WIDTH),1);
                               dbm.Rows=h;
                               dbm.Depth=1;
                               dbm.Planes[0]=tmask;
@@ -322,7 +322,14 @@ static long Setimgcopy(struct Imgcopy *img,struct Amset *ams)
          case AOCDV_Displayed:
             if(tag->ti_Data && img->source && !img->source->bitmap
             && !(img->source->flags&(IMSF_ERROR|IMSF_DECODEWAIT|IMSF_EAGERDECODE)))
-            {  Asetattrs(img->source,AOIMS_Requestdecode,TRUE,TAG_END);
+            {  /* Prefer DCT/libwebp scale-on-decode when layout size is known. */
+               if(img->swidth>0 && img->sheight>0)
+               {  Asetattrs(img->source,
+                     AOIMS_OutWidth,(ULONG)img->swidth,
+                     AOIMS_OutHeight,(ULONG)img->sheight,
+                     TAG_END);
+               }
+               Asetattrs(img->source,AOIMS_Requestdecode,TRUE,TAG_END);
             }
             break;
          case AOCDV_Width:
@@ -386,6 +393,9 @@ static long Getimgcopy(struct Imgcopy *img,struct Amset *ams)
    {  switch(tag->ti_Tag)
       {  case AOCDV_Ready:
             PUTATTR(tag,BOOLVAL(img->bitmap));
+            break;
+         case AOCDV_Sourcedriver:
+            PUTATTR(tag,img->source);
             break;
          case AOCDV_Imagebitmap:
             PUTATTR(tag,img->bitmap);

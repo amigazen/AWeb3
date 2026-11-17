@@ -90,7 +90,7 @@ static void AmiSSLupdatehelp(UBYTE *text)
   }
 
   /* Syncrequest returns GA_ID (1..n). */
-  result = Syncrequest("AWeb", text, "_Get AmiSSL|_OK ", 0);
+  result = Syncrequest("AWebGo", text, "_Get AmiSSL|_OK ", 0);
   if (result == 1)
   {
     Inputwindocsmart(win, AMISSL_UPDATE_URL, NULL);
@@ -230,10 +230,16 @@ static BOOL Assl_wait_io(struct Assl *assl, BOOL want_read, BOOL want_write, lon
    tv.tv_usec = 0;
    nfds = assl->sock + 1;
 
-   /* Retry on EINTR (errno 4): same rationale as Readblock — not a fatal select error. */
+   /* Retry on EINTR (errno 4): same rationale as Readblock — not a fatal select error.
+    *
+    * Do NOT hold socketbase_swap_sema across WaitSelect.  That global lock would
+    * serialize every HTTP task for up to `seconds` and stall parallel fetches
+    * (stylesheet TCP/TLS while HTML drains a chunked trailer).  bsdsocket LVOs
+    * capture A6 at stub entry; SocketBase only needs to be correct for the call. */
    intr_tries = 0;
    for(;;)
-   {  saved = AcquireSocketBaseSwap(assl->socketbase);
+   {  saved = SocketBase;
+      SocketBase = assl->socketbase;
       rc = WaitSelect((int)nfds,
                       want_read ? &rfds : NULL,
                       want_write ? &wfds : NULL,
@@ -244,7 +250,7 @@ static BOOL Assl_wait_io(struct Assl *assl, BOOL want_read, BOOL want_write, lon
       if(rc < 0)
       {  errno_value = Errno();
       }
-      ReleaseSocketBaseSwap(saved);
+      SocketBase = saved;
 
       if(rc > 0) return TRUE;
       if(rc == 0)
@@ -1262,7 +1268,7 @@ struct Assl *Assl_initamissl(struct Library *socketbase) {
           debug_printf("DEBUG: Assl_initamissl: OpenAmiSSLTags() failed\n");
           PutStr("ERROR: OpenAmiSSLTags() failed.\n");
           AmiSSLupdatehelp(
-              "AWeb could not initialize AmiSSL 5.27+.\nPlease check your "
+              "AWebGo could not initialize AmiSSL 5.27+.\nPlease check your "
               "AmiSSL installation and try again.\n\n"
               "You can download/update AmiSSL from Aminet:\n"
               AMISSL_UPDATE_URL);
@@ -1274,7 +1280,7 @@ struct Assl *Assl_initamissl(struct Library *socketbase) {
             "DEBUG: Assl_initamissl: Failed to open amisslmaster.library\n");
         PutStr("ERROR: Could not open amisslmaster.library.\n");
         AmiSSLupdatehelp(
-            "AWeb requires amisslmaster.library version 5.27 or newer for "
+            "AWebGo requires amisslmaster.library version 5.27 or newer for "
             "SSL/TLS connections.\nPlease install or update AmiSSL and try "
             "again.\n\n"
             "You can download/update AmiSSL from Aminet:\n"
@@ -2512,6 +2518,10 @@ __asm long Assl_write(register __a0 struct Assl *assl,
   /* CRITICAL: Shadow global AmiSSLBase */
   /* struct Library *AmiSSLBase = NULL; */ /* Removed - use global directly */
   /* struct Library *local_amisslbase = NULL; */ /* Removed */
+
+  /* Empty write is a no-op success (POST with Content-Length: 0). */
+  if (assl && buffer && length == 0)
+    return 0;
 
   /* Validate basic parameters first */
   /* Validate buffer pointer range to prevent CHK instruction errors */

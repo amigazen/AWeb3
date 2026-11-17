@@ -1,0 +1,925 @@
+<!--
+/**********************************************************************
+ * 
+ * This file is part of the AWeb distribution
+ *
+ * Copyright (C) 2025-2026 amigazen project
+ *
+ * This program is free software; you can redistribute it and/or modify
+ * it under the terms of the AWeb Public License as included in this
+ * distribution.
+ *
+ * This program is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+ * AWeb Public License for more details.
+ *
+ **********************************************************************/
+-->
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<title>AWebGo HTML5 Compatibility Test Page</title>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="Description" content="HTML5 and modern CSS compatibility test for AWebGo">
+<meta name="Keywords" content="HTML5, CSS, flexbox, media queries, var, calc, sticky, srcset, gradient, compatibility, test, AWebGo">
+<style type="text/css">
+/* Embedded styles exercise the Go engine features shipped through 2026-11-12. */
+:root {
+  --accent: #336699;
+  --accent-text: #ffffff;
+  --panel-bg: #f0f0f0;
+  --warn-bg: #ffe8cc;
+  --gap: 8px;
+  --box-pad: 12px;
+}
+body { margin: 8px; }
+.mq-wide, .mq-narrow {
+  margin: 8px 0; padding: 8px; border: 1px solid #888888;
+  background: var(--panel-bg); font-family: sans-serif; font-size: small;
+}
+/* Breakpoint 480px: a full 640x480 Amiga window stays on the "wide" side. */
+.mq-narrow { display: none; background: var(--warn-bg); border-color: #cc6600; }
+@media (max-width: 480px) {
+  .mq-wide { display: none; }
+  .mq-narrow { display: block; }
+  .flex-demo { flex-direction: column; }
+  .grid-demo { grid-template-columns: 1fr; }
+  .grid-minmax { grid-template-columns: 1fr; }
+}
+@media (width >= 481px) {
+  .mq-range-note { border-color: var(--accent); }
+}
+.flex-demo {
+  display: flex; flex-wrap: wrap; gap: var(--gap);
+  background: #e8e8e8; padding: var(--gap); border: 1px solid #888888;
+}
+.flex-demo > div {
+  flex: 1 1 100px; background: #ffffff; border: 1px solid #666666;
+  padding: 6px; font-family: sans-serif; font-size: small;
+}
+.grid-demo {
+  display: grid;
+  grid-template-columns: 1fr 1fr 1fr;
+  gap: var(--gap);
+  background: #e8e8e8; padding: var(--gap); border: 1px solid #888888;
+}
+.grid-demo > div {
+  background: #ffffff; border: 1px solid #666666; padding: 6px;
+  font-family: sans-serif; font-size: small;
+}
+.grid-minmax {
+  display: grid;
+  grid-template-columns: minmax(60px, 1fr) minmax(90px, 2fr) auto;
+  gap: var(--gap);
+  background: #e8e8e8; padding: var(--gap); border: 1px solid #888888;
+}
+.grid-minmax > div {
+  background: #ffffff; border: 1px solid #666666; padding: 6px;
+  font-family: sans-serif; font-size: small;
+}
+.boxy {
+  box-sizing: border-box;
+  max-width: 360px;
+  width: 100%;
+  width: calc(100% - 16px);
+  padding: var(--box-pad);
+  border: 4px solid var(--accent);
+  background: #ddeeff;
+  font-family: sans-serif;
+}
+.calc-bar {
+  box-sizing: border-box;
+  width: clamp(80px, 55%, 280px);
+  min-height: 24px;
+  background: var(--accent);
+  color: var(--accent-text);
+  text-align: center;
+  font-family: sans-serif;
+  font-size: small;
+  padding: 4px;
+}
+.gen:before { content: "[before] "; color: #006600; font-weight: bold; }
+.gen:after  { content: " [after]"; color: #660066; font-weight: bold; }
+.is-demo :is(em, strong) { background: #ffff99; }
+.where-demo :where(code) { background: #e0e0ff; padding: 0 3px; }
+.not-demo :not(strong) { color: #333333; }
+.not-demo strong { color: #cc0000; }
+.has-demo div:has(> .flag) {
+  border: 2px solid #006600;
+  background: #e8ffe8;
+  padding: 6px;
+  margin: 4px 0;
+}
+.has-demo div:has(+ .next) {
+  border-bottom: 2px dashed #336699;
+}
+.section-chrome header, .section-chrome footer, .section-chrome nav,
+.section-chrome aside {
+  background: var(--panel-bg); border: 1px solid #888888; padding: 6px 8px;
+  margin: 4px 0; font-family: sans-serif; font-size: small;
+}
+.section-chrome main { border: 1px dashed #666666; padding: 8px; margin: 4px 0; }
+.section-chrome article, .section-chrome section {
+  border: 1px solid #aaaaaa; padding: 6px; margin: 6px 0; background: #fafafa;
+}
+mark { background: #ffff00; }
+[hidden] { display: none; }
+.var-card {
+  background: var(--accent);
+  color: var(--accent-text);
+  padding: 10px;
+  font-family: sans-serif;
+  max-width: 360px;
+}
+.var-fallback {
+  color: var(--missing-color, #006600);
+  font-family: sans-serif;
+  font-weight: bold;
+}
+.opacity-demo {
+  background: #336699;
+  color: #ffffff;
+  padding: 10px;
+  font-family: sans-serif;
+  opacity: 0.45;
+  max-width: 360px;
+}
+.grad-linear {
+  height: 64px;
+  border: 1px solid #666666;
+  background: linear-gradient(to right, #336699, #ffe8cc, #cc0000);
+}
+.grad-radial {
+  height: 96px;
+  border: 1px solid #666666;
+  background: radial-gradient(circle, #ffffff, #336699 60%, #001133);
+}
+.transform-demo {
+  font-family: sans-serif;
+  letter-spacing: 2px;
+  text-transform: uppercase;
+}
+.clip-box {
+  width: 180px;
+  height: 48px;
+  overflow: hidden;
+  border: 1px solid #666666;
+  background: #e8e8e8;
+  font-family: sans-serif;
+  font-size: small;
+}
+.stack-host {
+  position: relative;
+  height: 72px;
+  max-width: 320px;
+  background: #e8e8e8;
+  border: 1px solid #888888;
+}
+.stack-low, .stack-high {
+  position: absolute;
+  left: 8px;
+  width: 130px;
+  padding: 6px;
+  font-family: sans-serif;
+  font-size: small;
+  color: #ffffff;
+}
+.stack-low {
+  top: 12px;
+  background: #cc0000;
+  z-index: 1;
+}
+.stack-high {
+  top: 28px;
+  left: 40px;
+  background: #006600;
+  z-index: 5;
+}
+.sticky-bar {
+  position: sticky;
+  top: 0;
+  background: #224466;
+  color: #ffffff;
+  padding: 4px 8px;
+  font-family: sans-serif;
+  font-size: small;
+  border: 1px solid #001122;
+  z-index: 10;
+}
+/* Short scrollport so sticky pinning is obvious on a 480-tall screen. */
+.sticky-scroll {
+  max-height: 96px;
+  max-width: 360px;
+  overflow: auto;
+  border: 1px solid #888888;
+  background: #fafafa;
+  font-family: sans-serif;
+  font-size: small;
+}
+.sticky-scroll p { margin: 6px; }
+.supports-ok { display: none; padding: 8px; border: 1px solid #006600; background: #e8ffe8; }
+.supports-no { display: block; padding: 8px; border: 1px solid #cc0000; background: #ffe8e8; }
+@supports (display: flex) {
+  .supports-ok { display: block; }
+  .supports-no { display: none; }
+}
+.aspect-box {
+  width: 128px;
+  aspect-ratio: 16 / 9;
+  background: #99aacc;
+  border: 1px solid #336699;
+}
+.svg-box {
+  border: 1px dashed #666666;
+  padding: 4px;
+  display: inline-block;
+  vertical-align: middle;
+}
+/* Cosmetic paint + bg-image blit (2026-11-12) — sized for 640x480. */
+.radius-demo {
+  width: 120px;
+  height: 48px;
+  background: #336699;
+  color: #ffffff;
+  text-align: center;
+  font-family: sans-serif;
+  font-size: small;
+  line-height: 48px;
+  border-radius: 12px;
+}
+.shadow-demo {
+  width: 140px;
+  height: 40px;
+  margin: 8px 4px 16px 4px;
+  background: #ffe8cc;
+  border: 1px solid #cc6600;
+  font-family: sans-serif;
+  font-size: small;
+  text-align: center;
+  line-height: 40px;
+  box-shadow: 6px 6px #666666;
+}
+.fit-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: flex-start;
+}
+.fit-frame {
+  width: 96px;
+  height: 64px;
+  border: 1px solid #666666;
+  background: #e8e8e8;
+  overflow: hidden;
+}
+.fit-frame img {
+  width: 100%;
+  height: 100%;
+  display: block;
+}
+.fit-contain img { object-fit: contain; }
+.fit-cover img { object-fit: cover; }
+.fit-none img { object-fit: none; }
+.fit-scale img { object-fit: scale-down; }
+.fit-opacity0 img {
+  object-fit: contain;
+  opacity: 0;
+}
+.fit-label {
+  font-family: sans-serif;
+  font-size: small;
+  text-align: center;
+  width: 96px;
+}
+.bg-url-cover, .bg-url-contain {
+  width: 160px;
+  height: 72px;
+  border: 1px solid #666666;
+  background-repeat: no-repeat;
+  background-position: center;
+  font-family: sans-serif;
+  font-size: small;
+  color: #ffffff;
+  text-shadow: 1px 1px #000000;
+}
+.bg-url-cover {
+  background-image: url("aweb.iff");
+  background-size: cover;
+}
+.bg-url-contain {
+  background-image: url("aweb.iff");
+  background-size: contain;
+  background-color: #224466;
+}
+</style>
+</head>
+<body background="awebbg.iff" bgcolor="#ffffff" text="#000000" link="#0000ff" vlink="#800080" alink="#ff0000">
+
+<h1><img src="aweb.iff" width="192" height="93" alt="(logo)">&nbsp; HTML5 Compatibility Test</h1>
+
+<p>This page tests <strong>AWebGo</strong> support for <strong>HTML5</strong> sectioning and
+semantics plus modern CSS in the Go layout engine: flex/grid, <code>@media</code>,
+<code>var(--*)</code>, <code>calc()</code>/<code>clamp()</code>, sticky, z-index clip stacks,
+gradients, full <code>srcset</code>/<code>picture</code>, <code>:has()</code>,
+<code>border-radius</code>, <code>box-shadow</code>, <code>object-fit</code>,
+<code>background-image:url()</code>, and related features added through 2026-11-12.
+Sized for a typical <strong>640&times;480</strong> Amiga window:
+the narrow breakpoint is <strong>480px</strong>, so flex/grid stay multi-column on that
+screen. Same style as <a href="html4_test.html">html4_test.html</a>.
+Deferred items stay under Limitations.</p>
+
+<hr>
+
+<a name="top"></a>
+<center>
+<h2>Quick Navigation</h2>
+<a href="#doctype">Doctype</a> |
+<a href="#media">@media</a> |
+<a href="#sectioning">Sectioning</a> |
+<a href="#semantics">Semantics</a> |
+<a href="#flex">Flex</a> |
+<a href="#grid">Grid</a> |
+<a href="#vars">var()</a> |
+<a href="#calc">calc</a> |
+<a href="#picture">srcset</a> |
+<a href="#gradients">Gradients</a> |
+<a href="#radius">border-radius</a> |
+<a href="#shadow">box-shadow</a> |
+<a href="#object-fit">object-fit</a> |
+<a href="#bg-image">bg-image</a> |
+<a href="#sticky">Sticky / z-index</a> |
+<a href="#clip">Overflow clip</a> |
+<a href="#has">:has</a> |
+<a href="#generated">::before</a> |
+<a href="#selectors">:is / :not</a> |
+<a href="#opacity">Opacity</a> |
+<a href="#transform-text">text-transform</a> |
+<a href="#supports">@supports</a> |
+<a href="#svg">SVG</a> |
+<a href="#aspect">aspect-ratio</a> |
+<a href="#box">box-sizing</a> |
+<a href="#details">details</a> |
+<a href="#forms">Forms</a> |
+<a href="#hidden">hidden</a> |
+<a href="#utf8">UTF-8</a> |
+<a href="#limits">Limitations</a>
+</center>
+
+<hr>
+
+<a name="doctype"></a>
+<h2>H5-1: HTML5 doctype and charset</h2>
+<p><strong>What it tests:</strong> <code>&lt;!DOCTYPE html&gt;</code>,
+<code>&lt;meta charset="utf-8"&gt;</code>, and <code>lang</code> on
+<code>&lt;html&gt;</code>.</p>
+<p><strong>Expected:</strong> This document loads as HTML. Page title and UTF-8
+sections below render correctly.</p>
+<table border="1" bgcolor="#f0f0f0" cellpadding="10" width="100%">
+<tr><td>
+<strong>Pass if:</strong> You can read this page and the navigation links work.
+</td></tr>
+</table>
+<p><a href="#top">Back to top</a></p>
+<hr>
+
+<a name="media"></a>
+<h2>H5-2: CSS @media (max-width and range)</h2>
+<p><strong>What it tests:</strong> Viewport media queries including
+<code>(max-width:480px)</code> and range syntax <code>(width &gt;= 481px)</code>.
+On a 640&times;480 screen you should see the wide banner; shrink below 480px to flip.</p>
+<p><strong>Expected:</strong> Exactly one banner visible. Wide = grey; narrow = orange.
+On viewports &ge;481px the range rule accents the wide box border.</p>
+<div class="mq-wide mq-range-note"><strong>Wide viewport (&gt;480px):</strong> max-width
+branch not matched (normal for 640&times;480); range <code>(width &gt;= 481px)</code>
+accents this box.</div>
+<div class="mq-narrow"><strong>Narrow viewport (&le;480px):</strong> AWebGo applied
+<code>@media (max-width:480px)</code>.</div>
+<p><a href="#top">Back to top</a></p>
+<hr>
+
+<a name="sectioning"></a>
+<h2>H5-3: HTML5 sectioning elements</h2>
+<p><strong>What it tests:</strong> UA block display for
+<code>header</code>, <code>nav</code>, <code>main</code>, <code>section</code>,
+<code>article</code>, <code>aside</code>, <code>footer</code>,
+<code>figure</code>, <code>figcaption</code>.</p>
+<p><strong>Expected:</strong> Each region stacks as a labelled block.</p>
+<table border="1" bgcolor="#f0f0f0" cellpadding="10" width="100%">
+<tr><td>
+<div class="section-chrome">
+<header>header — site or page chrome</header>
+<nav>nav — <a href="#top">Top</a> | <a href="#flex">Flex</a> | <a href="#limits">Limits</a></nav>
+<main>
+<section>
+<strong>section</strong>
+<article>
+<strong>article</strong> — primary content block.
+<figure>
+<img src="aweb.iff" width="96" height="46" alt="AWeb logo sample">
+<figcaption>figcaption under figure</figcaption>
+</figure>
+</article>
+</section>
+<aside>aside — related note</aside>
+</main>
+<footer>footer — page footer</footer>
+</div>
+</td></tr>
+</table>
+<p><a href="#top">Back to top</a></p>
+<hr>
+
+<a name="semantics"></a>
+<h2>H5-4: Semantic inline elements</h2>
+<p><strong>What it tests:</strong> <code>mark</code>, <code>time</code>,
+<code>data</code>, <code>wbr</code>, <code>abbr</code>.</p>
+<table border="1" bgcolor="#f0f0f0" cellpadding="10" width="100%">
+<tr><td>
+<p>Highlighted with mark: <mark>this phrase should have a yellow background</mark>.</p>
+<p>Publication date: <time datetime="2026-11-12">12 November 2026</time>.</p>
+<p>Machine value: <data value="42">forty-two</data>.</p>
+<p>Abbreviation: <abbr title="HyperText Markup Language">HTML</abbr>.</p>
+<p>Soft break opportunity:
+supercalifragilistic<wbr>expialidocious-awebgo-html5-test-token.</p>
+</td></tr>
+</table>
+<p><a href="#top">Back to top</a></p>
+<hr>
+
+<a name="flex"></a>
+<h2>H5-5: Flexbox</h2>
+<p><strong>What it tests:</strong> <code>display:flex</code>, wrap, flex basis
+(<code>1 1 100px</code> so three cards fit a 640-wide content area), and column
+direction under <code>@media (max-width:480px)</code>.</p>
+<p><strong>Expected:</strong> Three cards side by side at 640&times;480; stacked only when
+narrower than 480px.</p>
+<div class="flex-demo">
+<div><strong>Flex A</strong><br>grow / shrink / basis</div>
+<div><strong>Flex B</strong><br>wrap enabled</div>
+<div><strong>Flex C</strong><br>media reflow</div>
+</div>
+<p><a href="#top">Back to top</a></p>
+<hr>
+
+<a name="grid"></a>
+<h2>H5-6: CSS Grid (fr and minmax)</h2>
+<p><strong>What it tests:</strong> <code>display:grid</code>, <code>1fr</code> tracks, and
+<code>minmax()</code> columns.</p>
+<p><strong>Expected:</strong> First demo is three equal columns at 640&times;480 (one column
+only under 480px). Second demo is uneven minmax tracks that still fit ~640 wide.</p>
+<div class="grid-demo">
+<div><strong>Grid 1</strong><br>1fr track</div>
+<div><strong>Grid 2</strong><br>1fr track</div>
+<div><strong>Grid 3</strong><br>1fr track</div>
+</div>
+<p></p>
+<div class="grid-minmax">
+<div><strong>minmax 80..1fr</strong></div>
+<div><strong>minmax 120..2fr</strong></div>
+<div><strong>auto</strong></div>
+</div>
+<p><a href="#top">Back to top</a></p>
+<hr>
+
+<a name="vars"></a>
+<h2>H5-15: CSS custom properties (var cascade)</h2>
+<p><strong>What it tests:</strong> <code>:root { --accent:... }</code> inheritance and
+<code>var(--name)</code> / <code>var(--missing, fallback)</code> resolution at cascade
+time (2026-11-12).</p>
+<p><strong>Expected:</strong> Blue card uses <code>--accent</code> / <code>--accent-text</code>.
+Fallback line is green via <code>var(--missing-color, #006600)</code>.</p>
+<table border="1" bgcolor="#f0f0f0" cellpadding="10" width="100%">
+<tr><td>
+<div class="var-card">Background and text colours come from custom properties.</div>
+<p class="var-fallback">Fallback colour when --missing-color is unset.</p>
+</td></tr>
+</table>
+<p><a href="#top">Back to top</a></p>
+<hr>
+
+<a name="calc"></a>
+<h2>H5-16: calc / min / max / clamp</h2>
+<p><strong>What it tests:</strong> Length math in style (<code>calc()</code>,
+<code>clamp()</code>).</p>
+<p><strong>Expected:</strong> Blue bar width sits between 80px and 280px
+(<code>clamp(80px, 55%, 280px)</code>) and flexes as you resize under 640.</p>
+<div class="calc-bar">clamp(80px, 55%, 280px)</div>
+<p><a href="#top">Back to top</a></p>
+<hr>
+
+<a name="picture"></a>
+<h2>H5-7: picture, srcset and sizes</h2>
+<p><strong>What it tests:</strong> Full candidate pick — width descriptors +
+<code>sizes</code>, density descriptors with implicit <code>src</code> as 1x, and
+<code>&lt;picture&gt;&lt;source media|type&gt;</code> (2026-11-12).</p>
+<p><strong>Expected:</strong> Logos appear. At 640&times;480 the width-based
+<code>srcset</code> prefers a mid/large candidate; under 400px
+<code>picture</code>/<code>sizes</code> may pick <code>aweb.gif</code>. Density sample should use
+the 1x <code>src</code> on typical Amiga screens.</p>
+<table border="1" bgcolor="#f0f0f0" cellpadding="10" width="100%">
+<tr><td>
+<p><strong>picture + type/media source:</strong></p>
+<picture>
+<source media="(max-width: 400px)" srcset="aweb.gif" type="image/gif">
+<source srcset="aweb.png" type="image/png">
+<img src="aweb.iff" width="160" height="78" alt="AWeb logo via picture">
+</picture>
+<p><strong>width srcset + sizes (45vw):</strong></p>
+<img src="aweb.iff"
+     srcset="aweb.gif 96w, aweb.png 192w, aweb_banner.png 468w"
+     sizes="(max-width: 400px) 96px, 45vw"
+     width="160" height="78"
+     alt="width-based srcset">
+<p><strong>density srcset with src as implicit 1x:</strong></p>
+<img src="aweb.iff"
+     srcset="aweb.png 2x"
+     width="160" height="78"
+     alt="density srcset with src 1x">
+</td></tr>
+</table>
+<p><a href="#top">Back to top</a></p>
+<hr>
+
+<a name="gradients"></a>
+<h2>H5-17: linear-gradient and radial-gradient</h2>
+<p><strong>What it tests:</strong> Parsed <code>background</code> /
+<code>background-image</code> gradients painted as banded rectangles
+(linear + radial, 2026-11-12).</p>
+<p><strong>Expected:</strong> A horizontal colour blend and a circular radial blend
+(banded approximation, not a smooth GPU gradient).</p>
+<table border="1" bgcolor="#f0f0f0" cellpadding="10" width="100%">
+<tr><td>
+<p>linear-gradient(to right, #336699, #ffe8cc, #cc0000)</p>
+<div class="grad-linear"></div>
+<p>radial-gradient(circle, #ffffff, #336699 60%, #001133)</p>
+<div class="grad-radial"></div>
+</td></tr>
+</table>
+<p><a href="#top">Back to top</a></p>
+<hr>
+
+<a name="sticky"></a>
+<h2>H5-18: sticky and z-index</h2>
+<p><strong>What it tests:</strong> <code>position:sticky</code> with scroll rebuild, and
+positioned stacking via <code>z-index</code> (2026-11-12).</p>
+<p><strong>Expected:</strong> Scroll the short pane (fits a 480-tall screen) — the blue
+sticky bar stays pinned. Green stack box (z-index 5) covers red (z-index 1).</p>
+<table border="1" bgcolor="#f0f0f0" cellpadding="10" width="100%">
+<tr><td>
+<div class="sticky-scroll">
+<div class="sticky-bar">position:sticky — scroll this pane</div>
+<p>Line 1 of scrollable content.</p>
+<p>Line 2 — keep scrolling.</p>
+<p>Line 3 — sticky bar should remain visible at the top.</p>
+<p>Line 4 — more filler for the 96px scrollport.</p>
+<p>Line 5 — end of sticky scroll sample.</p>
+<p>Line 6 — extra line so you can scroll on 640&times;480.</p>
+</div>
+<p></p>
+<div class="stack-host">
+<div class="stack-low">z-index:1 (red, under)</div>
+<div class="stack-high">z-index:5 (green, on top)</div>
+</div>
+</td></tr>
+</table>
+<p><a href="#top">Back to top</a></p>
+<hr>
+
+<a name="clip"></a>
+<h2>H5-19: overflow clip</h2>
+<p><strong>What it tests:</strong> Paint clip stack for <code>overflow:hidden</code>
+(descendants outside the box are culled).</p>
+<p><strong>Expected:</strong> Only the first part of the long sentence is visible inside
+the bordered box; the rest is clipped.</p>
+<div class="clip-box">OVERFLOW CLIP — this sentence is intentionally very long so that
+overflow:hidden must cut it off inside the fixed-height box instead of painting outside.</div>
+<p><a href="#top">Back to top</a></p>
+<hr>
+
+<a name="has"></a>
+<h2>H5-20: :has()</h2>
+<p><strong>What it tests:</strong> Relative <code>:has(&gt; .flag)</code> and
+<code>:has(+ .next)</code> (simple args; nested chains still rejected).</p>
+<p><strong>Expected:</strong> The panel that directly contains <code>.flag</code> gets a green
+border. The sibling before <code>.next</code> gets a dashed bottom border.</p>
+<table border="1" bgcolor="#f0f0f0" cellpadding="10" width="100%">
+<tr><td>
+<div class="has-demo">
+<div><span class="flag">flag child</span> — parent matched by :has(&gt; .flag)</div>
+<div>no flag — should stay plain</div>
+<div>before next</div>
+<div class="next">.next sibling</div>
+</div>
+</td></tr>
+</table>
+<p><a href="#top">Back to top</a></p>
+<hr>
+
+<a name="generated"></a>
+<h2>H5-8: ::before / ::after string content</h2>
+<p><strong>What it tests:</strong> Generated content strings on
+<code>::before</code> / <code>::after</code>.</p>
+<p><strong>Expected:</strong> Green <code>[before]</code> and purple <code>[after]</code> around the
+middle text.</p>
+<table border="1" bgcolor="#f0f0f0" cellpadding="10" width="100%">
+<tr><td>
+<p class="gen">generated content middle</p>
+</td></tr>
+</table>
+<p><a href="#top">Back to top</a></p>
+<hr>
+
+<a name="selectors"></a>
+<h2>H5-9: :is(), :where() and :not()</h2>
+<p><strong>What it tests:</strong> <code>:is(em, strong)</code>, <code>:where(code)</code>, and
+minimal <code>:not(strong)</code>.</p>
+<p><strong>Expected:</strong> Emphasis/strong yellow; code light blue; only
+<strong>strong</strong> is red in the :not demo.</p>
+<table border="1" bgcolor="#f0f0f0" cellpadding="10" width="100%">
+<tr><td>
+<div class="is-demo">
+<p>Normal, <em>emphasized</em>, and <strong>strong</strong> text.</p>
+</div>
+<div class="where-demo">
+<p>Inline <code>code</code> sample.</p>
+</div>
+<div class="not-demo">
+<p>Plain and <em>emphasis</em> stay dark; <strong>strong is red</strong>.</p>
+</div>
+</td></tr>
+</table>
+<p><a href="#top">Back to top</a></p>
+<hr>
+
+<a name="opacity"></a>
+<h2>H5-21: opacity</h2>
+<p><strong>What it tests:</strong> <code>opacity</code> multiplying background/border/text
+alpha in paint.</p>
+<p><strong>Expected:</strong> Blue panel looks washed / translucent over the page
+background (~0.45).</p>
+<div class="opacity-demo">opacity: 0.45</div>
+<p><a href="#top">Back to top</a></p>
+<hr>
+
+<a name="transform-text"></a>
+<h2>H5-22: text-transform and letter-spacing</h2>
+<p><strong>What it tests:</strong> Inherited <code>text-transform:uppercase</code> and
+<code>letter-spacing</code> in measure/paint.</p>
+<p><strong>Expected:</strong> The sample reads in spaced capitals.</p>
+<table border="1" bgcolor="#f0f0f0" cellpadding="10" width="100%">
+<tr><td>
+<p class="transform-demo">amiga web browser</p>
+</td></tr>
+</table>
+<p><a href="#top">Back to top</a></p>
+<hr>
+
+<a name="supports"></a>
+<h2>H5-23: @supports</h2>
+<p><strong>What it tests:</strong> <code>@supports (display: flex)</code> gating (engine
+reports true for features it implements).</p>
+<p><strong>Expected:</strong> Green “supports flex” panel visible; red failure panel hidden.</p>
+<div class="supports-ok"><strong>@supports (display:flex)</strong> matched — flex is available.</div>
+<div class="supports-no"><strong>@supports failed</strong> — flex not reported.</div>
+<p><a href="#top">Back to top</a></p>
+<hr>
+
+<a name="svg"></a>
+<h2>H5-24: inline SVG as replaced</h2>
+<p><strong>What it tests:</strong> Inline <code>&lt;svg&gt;</code> intrinsic size from
+width/height or viewBox (path paint still deferred — expect a reserved box).</p>
+<p><strong>Expected:</strong> A dashed box about 120×60 CSS pixels is reserved beside
+the label (fill/stroke drawing may be empty for now).</p>
+<table border="1" bgcolor="#f0f0f0" cellpadding="10" width="100%">
+<tr><td>
+<span class="svg-box">
+<svg width="120" height="60" viewBox="0 0 120 60" xmlns="http://www.w3.org/2000/svg">
+  <rect x="4" y="4" width="112" height="52" fill="#336699" stroke="#001122" stroke-width="2"/>
+  <text x="60" y="36" text-anchor="middle" fill="#ffffff" font-size="14">SVG</text>
+</svg>
+</span>
+— inline SVG replaced box
+</td></tr>
+</table>
+<p><a href="#top">Back to top</a></p>
+<hr>
+
+<a name="radius"></a>
+<h2>H5-26: border-radius</h2>
+<p><strong>What it tests:</strong> Uniform <code>border-radius</code> with chamfered
+round fills (corner strips + middle rect).</p>
+<p><strong>Expected:</strong> Blue pill has visibly rounded corners (approx chamfer,
+not a perfect arc).</p>
+<table border="1" bgcolor="#f0f0f0" cellpadding="10" width="100%">
+<tr><td>
+<div class="radius-demo">radius 12px</div>
+</td></tr>
+</table>
+<p><a href="#top">Back to top</a></p>
+<hr>
+
+<a name="shadow"></a>
+<h2>H5-27: box-shadow</h2>
+<p><strong>What it tests:</strong> Offset + colour shadow under the background
+(blur/spread ignored).</p>
+<p><strong>Expected:</strong> Orange panel casts a solid grey shadow down/right
+(<code>6px 6px #666</code>) behind the fill.</p>
+<table border="1" bgcolor="#f0f0f0" cellpadding="10" width="100%">
+<tr><td>
+<div class="shadow-demo">box-shadow</div>
+</td></tr>
+</table>
+<p><a href="#top">Back to top</a></p>
+<hr>
+
+<a name="object-fit"></a>
+<h2>H5-28: object-fit and opacity:0 on replaced</h2>
+<p><strong>What it tests:</strong> <code>object-fit: contain | cover | none | scale-down</code>
+inside a fixed 96&times;64 frame with clip, and <code>opacity:0</code> skipping replaced paint.</p>
+<p><strong>Expected:</strong> Four different letterbox/crop behaviours for the logo;
+the fifth frame looks empty (image skipped) while its label remains.</p>
+<table border="1" bgcolor="#f0f0f0" cellpadding="10" width="100%">
+<tr><td>
+<div class="fit-row">
+<div>
+<div class="fit-frame fit-contain"><img src="aweb.iff" alt="contain"></div>
+<div class="fit-label">contain</div>
+</div>
+<div>
+<div class="fit-frame fit-cover"><img src="aweb.iff" alt="cover"></div>
+<div class="fit-label">cover</div>
+</div>
+<div>
+<div class="fit-frame fit-none"><img src="aweb.iff" alt="none"></div>
+<div class="fit-label">none</div>
+</div>
+<div>
+<div class="fit-frame fit-scale"><img src="aweb.iff" alt="scale-down"></div>
+<div class="fit-label">scale-down</div>
+</div>
+<div>
+<div class="fit-frame fit-opacity0"><img src="aweb.iff" alt="opacity zero"></div>
+<div class="fit-label">opacity:0</div>
+</div>
+</div>
+</td></tr>
+</table>
+<p><a href="#top">Back to top</a></p>
+<hr>
+
+<a name="bg-image"></a>
+<h2>H5-29: background-image url() with cover / contain</h2>
+<p><strong>What it tests:</strong> <code>background-image:url(...)</code> routed as a
+replaced image blit (<code>DI_REPLACED</code> / <code>DIF_IMAGE</code> → Ensureimg), with
+<code>background-size: cover</code> and <code>contain</code>.</p>
+<p><strong>Expected:</strong> Both boxes show the AWeb logo. Cover fills/crops the
+160&times;72 frame; contain letterboxes on the blue backdrop.</p>
+<table border="1" bgcolor="#f0f0f0" cellpadding="10" width="100%">
+<tr><td>
+<div class="fit-row">
+<div>
+<div class="bg-url-cover">&nbsp;cover</div>
+<div class="fit-label">bg-size:cover</div>
+</div>
+<div>
+<div class="bg-url-contain">&nbsp;contain</div>
+<div class="fit-label">bg-size:contain</div>
+</div>
+</div>
+</td></tr>
+</table>
+<p><a href="#top">Back to top</a></p>
+<hr>
+
+<a name="aspect"></a>
+<h2>H5-25: aspect-ratio</h2>
+<p><strong>What it tests:</strong> <code>aspect-ratio: 16 / 9</code> when height is auto.</p>
+<p><strong>Expected:</strong> Grey box is 128px wide and about 72px tall (16:9).</p>
+<div class="aspect-box"></div>
+<p><a href="#top">Back to top</a></p>
+<hr>
+
+<a name="box"></a>
+<h2>H5-10: box-sizing and max-width</h2>
+<p><strong>What it tests:</strong> <code>box-sizing:border-box</code> with padding/border
+inside <code>max-width</code> / <code>var(--box-pad)</code>.</p>
+<p><strong>Expected:</strong> Blue box never exceeds 360px including border and padding
+(fits a 640-wide content column).</p>
+<div class="boxy">box-sizing:border-box — padding and border count toward width.</div>
+<p><a href="#top">Back to top</a></p>
+<hr>
+
+<a name="details"></a>
+<h2>H5-11: details / summary</h2>
+<p><strong>What it tests:</strong> HTML5 disclosure elements (block UA style).</p>
+<table border="1" bgcolor="#f0f0f0" cellpadding="10" width="100%">
+<tr><td>
+<details open>
+<summary>summary — disclosure caption (open)</summary>
+<p>details body: additional information revealed under the summary.</p>
+</details>
+<details>
+<summary>summary — closed by default</summary>
+<p>This panel starts closed if the UA supports the open attribute.</p>
+</details>
+</td></tr>
+</table>
+<p><a href="#top">Back to top</a></p>
+<hr>
+
+<a name="forms"></a>
+<h2>H5-12: Labels and fieldset</h2>
+<p><strong>What it tests:</strong> <code>label</code>, <code>fieldset</code>,
+<code>legend</code> with ordinary text inputs.</p>
+<table border="1" bgcolor="#f0f0f0" cellpadding="10" width="100%">
+<tr><td>
+<form action="#" method="get">
+<fieldset>
+<legend>Sample fieldset</legend>
+<p><label for="h5name">Name</label><br>
+<input id="h5name" type="text" name="name" size="30"></p>
+<p><label for="h5mail">Email (type=email; may look like text)</label><br>
+<input id="h5mail" type="email" name="email" size="30"></p>
+<p><input type="submit" value="Submit (no-op)"></p>
+</fieldset>
+</form>
+</td></tr>
+</table>
+<p><a href="#top">Back to top</a></p>
+<hr>
+
+<a name="hidden"></a>
+<h2>H5-13: hidden attribute</h2>
+<p><strong>What it tests:</strong> <code>[hidden]{display:none}</code>.</p>
+<p><strong>Expected:</strong> SECRET hidden; VISIBLE shown.</p>
+<table border="1" bgcolor="#f0f0f0" cellpadding="10" width="100%">
+<tr><td>
+<p hidden>SECRET — if you can read this, hidden failed.</p>
+<p>VISIBLE — this paragraph should appear.</p>
+</td></tr>
+</table>
+<p><a href="#top">Back to top</a></p>
+<hr>
+
+<a name="utf8"></a>
+<h2>H5-14: UTF-8 text</h2>
+<p><strong>What it tests:</strong> UTF-8 document encoding with common punctuation.</p>
+<p><strong>Expected:</strong> Curly quotes, dashes, and accented letters render
+(TTEngine + fonts; see <code>about:fonts</code>).</p>
+<table border="1" bgcolor="#f0f0f0" cellpadding="10" width="100%">
+<tr><td>
+<p>“Curly quotes” — en dash – em dash — ellipsis&hellip;</p>
+<p>Latin-1 / UTF-8: café / caf&eacute;; naïve; &pound;9.99; &euro;20.</p>
+</td></tr>
+</table>
+<p><a href="#top">Back to top</a></p>
+<hr>
+
+<a name="limits"></a>
+<h2>Limitations (deferred / partial)</h2>
+<ul>
+<li><code>@font-face</code> / WOFF — deferred to ttengine integration</li>
+<li>Inline SVG <em>path paint</em> — box reserved; drawing later</li>
+<li>True arc <code>border-radius</code> (chamfer approx); shadow blur/spread</li>
+<li>Partial-alpha image blit; bg-size using decoded intrinsic once known</li>
+<li>Nested overflow sticky scrollports beyond the simple case</li>
+<li><code>sizes</code> with nested <code>calc()</code> — limited</li>
+<li>Nested <code>:has(.a .b)</code> descendant chains — rejected for now</li>
+<li><code>:nth-*</code> — not yet</li>
+<li><code>&lt;canvas&gt;</code>, <code>&lt;video&gt;</code>, <code>&lt;audio&gt;</code> playback — not a pass</li>
+</ul>
+
+<h3>Shipped in Go engine (covered above)</h3>
+<ul>
+<li><code>var(--*)</code> cascade + fallbacks</li>
+<li>Paint clip + z-index stacking; real sticky</li>
+<li>Full srcset / sizes / picture selection</li>
+<li>linear-gradient + radial-gradient band paint</li>
+<li><code>border-radius</code>, <code>box-shadow</code>, <code>object-fit</code>,
+<code>background-image:url()</code> blit with cover/contain</li>
+<li><code>:has()</code> simple / combinator forms; <code>:is</code> / <code>:where</code> / <code>:not</code></li>
+<li><code>calc</code> / <code>min</code> / <code>max</code> / <code>clamp</code>; opacity; text-transform; letter-spacing</li>
+</ul>
+
+<h3>Related tests</h3>
+<ul>
+<li><a href="html3_test.html">HTML 3.2 Compatibility Test</a></li>
+<li><a href="html4_test.html">HTML 4.0 Compatibility Test</a></li>
+<li><a href="css_test.html">CSS1/CSS2 Compatibility Test</a></li>
+<li><a href="stylesheet_test.html">External Stylesheet CSS1/CSS2 Test</a></li>
+<li><a href="about:fonts">about:fonts</a> — live font / UTF-8 diagnostics</li>
+</ul>
+
+<p><a href="#top">Back to top</a></p>
+<hr>
+
+<center>
+<p><small>Last Updated: 2026-11-12 - AWebGo HTML5 Compatibility Test</small></p>
+<p><a href="aweb.html">Back to AWeb documentation index</a> |
+<a href="html.html">HTML documentation</a></p>
+</center>
+
+</body>
+</html>

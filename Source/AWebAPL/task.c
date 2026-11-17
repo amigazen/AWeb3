@@ -20,6 +20,7 @@
 
 #include "aweb.h"
 #include "task.h"
+#include "url.h"
 #include "window.h"
 #include <dos/dosextens.h>
 #include <dos/dostags.h>
@@ -81,6 +82,32 @@ struct Ataskmsg
 
 static LIST(Atask) tasks;
 static struct Process *mainproc;    /* AWebs main process */
+static long main_stacksize;         /* measured once in Installtask */
+
+/*
+ * Spawned tasks inherit the main process stack (icon/CLI/$STACK cookie
+ * via pr_StackSize, or the live SP bounds).  Take the larger of the two
+ * and never go below the historical 20000 default — SSL needs headroom.
+ * Do not use SAS/C __stack; that swap path is buggy (aweb uses $STACK).
+ */
+static long Measuremainstack(void)
+{  struct Process *pr;
+   long from_sp,from_pr,size;
+
+   pr=mainproc;
+   if(!pr) pr=(struct Process *)FindTask(NULL);
+   from_sp=(long)((ULONG)pr->pr_Task.tc_SPUpper-(ULONG)pr->pr_Task.tc_SPLower);
+   from_pr=pr->pr_StackSize;
+   size=from_sp;
+   if(from_pr>size) size=from_pr;
+   if(size<20000) size=20000;
+   return size;
+}
+
+static long Mainprocessstacksize(void)
+{  if(main_stacksize>0) return main_stacksize;
+   return Measuremainstack();
+}
 
 /* startsema is used to protect the subtask from inspecting its tc_UserData
  * field before the main task has set it up.
@@ -308,12 +335,16 @@ long Updatetask(struct Amessage *amsg)
          atm->task=task;
          atm->flags=TSMF_UPDATE;
          ObtainSemaphore(&portsema);
-//KPrintF("%08lx - Updatetask msg=%08lx\n",task,atm);
          PutMsg(taskport,atm);
          ReleaseSemaphore(&portsema);
+         AwebLog("task","sync send msg=%p Updatetask task=%p",
+            atm,FindTask(NULL));
+         AwebLog("task","block: ENTER WaitPort upd msg=%p",atm);
          WaitPort(task->updport);
-//KPrintF("%08lx - Continues  msg=%08lx\n",task,atm);
+         AwebLog("task","block: LEAVE WaitPort upd msg=%p",atm);
          atm=(struct Ataskmsg *)GetMsg(task->updport);
+         AwebLog("task","sync reply msg=%p Updatetask task=%p",
+            atm,FindTask(NULL));
          result=atm->result;
          FREE(atm);
       }
@@ -326,9 +357,12 @@ long UpdatetaskattrsA(struct TagItem *tags)
    struct Atask *task=FindTask(NULL)->tc_UserData;
    long result=0;
    BOOL async;
+   BOOL has_data;
+   static ULONG sync_data_waits;
    if(task->updport)
    {  if(atm=ALLOCSTRUCT(Ataskmsg,1,MEMF_PUBLIC|MEMF_CLEAR))
       {  async=GetTagData(AOTSK_Async,FALSE,tags);
+         has_data=GetTagData(AOURL_Data,0,tags)?TRUE:FALSE;
          atm->mn_ReplyPort=task->updport;
          if(async)
          {  atm->amsg=(struct Amessage *)CloneTagItems(tags);
@@ -339,14 +373,30 @@ long UpdatetaskattrsA(struct TagItem *tags)
          atm->task=task;
          atm->flags=TSMF_UPDATE|TSMF_UPDATEATTRS;
          if(async) atm->flags|=TSMF_ASYNC;
-//KPrintF("%08lx - Updatetaskattrs msg=%08lx async=%d\n",task,atm,async);
          ObtainSemaphore(&portsema);
          PutMsg(taskport,atm);
          ReleaseSemaphore(&portsema);
-         if(!async)
-         {  WaitPort(task->updport);
-//KPrintF("%08lx - Continues  msg=%08lx\n",task,atm);
+         if(async)
+         {  AwebLog("task","sync send async msg=%p task=%p",
+               atm,FindTask(NULL));
+         }
+         else
+         {  /* Log every sync wait (not every 8th) so a hung WaitPort shows
+             * which message address never got ReplyMsg. */
+            if(has_data)
+            {  sync_data_waits++;
+               AwebLog("task","sync send msg=%p n=%lu Data task=%p",
+                  atm,sync_data_waits,FindTask(NULL));
+            }
+            else
+               AwebLog("task","sync send msg=%p !Data task=%p",
+                  atm,FindTask(NULL));
+            AwebLog("task","block: ENTER WaitPort upd msg=%p",atm);
+            WaitPort(task->updport);
+            AwebLog("task","block: LEAVE WaitPort upd msg=%p",atm);
             atm=(struct Ataskmsg *)GetMsg(task->updport);
+            AwebLog("task","sync reply msg=%p n=%lu task=%p",
+               atm,has_data?sync_data_waits:0UL,FindTask(NULL));
             result=atm->result;
             FREE(atm);
          }
@@ -376,7 +426,9 @@ static void Processreply(struct Ataskmsg *atm)
 {  struct Atask *task;
    if(atm)
    {  task=atm->task;
-//KPrintF("%08lx * Processreply msg=%08lx\n",task,atm);
+      AwebLog("task","Processreply ENTER msg=%p task=%p flags=0x%04x async=%d",
+         atm,task,(unsigned)atm->flags,
+         (atm->flags&TSMF_ASYNC)?1:0);
       if(atm->flags&TSMF_UPDATE)
       {  if(task->target)
          {  task->flags|=TSKF_PROCESSING;
@@ -395,11 +447,11 @@ static void Processreply(struct Ataskmsg *atm)
          }
          if(atm->flags&TSMF_ASYNC)
          {  FreeTagItems((struct TagItem *)atm->amsg);
+            AwebLog("task","Processreply FREE async msg=%p",atm);
             FREE(atm);
          }
          else
-         {  
-//KPrintF("%08lx * Replied      msg=%08lx\n",task,atm);
+         {  AwebLog("task","Processreply ReplyMsg msg=%p",atm);
             ReplyMsg(atm);
          }
       }
@@ -426,7 +478,7 @@ static void Processtaskreply(struct Atask *task)
    do
    {  ObtainSemaphore(&portsema);
       process=FALSE;
-      for(msg=(struct Ataskmsg *)taskport->lh_Head;msg->ln_Succ;
+      for(msg=(struct Ataskmsg *)taskport->mp_MsgList.lh_Head;msg->ln_Succ;
          msg=(struct Ataskmsg *)msg->ln_Succ)
       {  if(msg->task==task)
          {  REMOVE(msg);
@@ -446,20 +498,34 @@ static void Setportsignal(void)
    SetSignal(signal,signal);
 }
 
+/* Count messages on taskport (caller must hold portsema). */
+static long Counttaskportmsgs(void)
+{  struct Node *n;
+   long c;
+   c=0;
+   for(n=taskport->mp_MsgList.lh_Head;n->ln_Succ;n=n->ln_Succ)
+      c++;
+   return c;
+}
+
 /* Wait until this message has been replied. Process other messages from
  * the same task. */
 static struct Ataskmsg *Waitformsg(struct Ataskmsg *atm)
 {  struct Ataskmsg *msg;
    BOOL process;
+   long npend;
    for(;;)
    {  process=FALSE;
       ObtainSemaphore(&portsema);
-      for(msg=(struct Ataskmsg *)taskport->lh_Head;msg->ln_Succ;
+      for(msg=(struct Ataskmsg *)taskport->mp_MsgList.lh_Head;msg->ln_Succ;
          msg=(struct Ataskmsg *)msg->ln_Succ)
       {  if(msg==atm)
-         {  REMOVE(msg);
+         {  npend=Counttaskportmsgs()-1;
+            REMOVE(msg);
             ReleaseSemaphore(&portsema);
             Setportsignal();
+            AwebLog("task","Waitformsg got want=%p leave pending~=%ld",
+               atm,npend);
             return atm;
          }
          else if(msg->task==atm->task)
@@ -469,9 +535,35 @@ static struct Ataskmsg *Waitformsg(struct Ataskmsg *atm)
             break;
          }
       }
+      if(!process)
+         npend=Counttaskportmsgs();
+      else
+         npend=0;
       ReleaseSemaphore(&portsema);
       if(process) Processreply(msg);
-      else Wait(1<<taskport->mp_SigBit);
+      else
+      {  /* A PutMsg from another subtask sets the port signal and wakes
+          * us, but that message is not atm.  Wait() cleared the bit; if
+          * we sleep again without Setportsignal the foreign message sits
+          * on the port forever and the sender blocks on its ReplyPort —
+          * classic main↔subtask deadlock under concurrent HTML+CSS. */
+         AwebLog("task","block: ENTER WaitformsgWait want=%p pending=%ld",
+            atm,npend);
+         Wait(1<<taskport->mp_SigBit);
+         AwebLog("task","block: LEAVE WaitformsgWait want=%p",atm);
+         ObtainSemaphore(&portsema);
+         npend=Counttaskportmsgs();
+         if(npend>0)
+         {  /* Foreign msgs consumed the signal; re-arm and yield so the
+             * awaited task gets CPU (busy Setportsignal+Wait starves it). */
+            Setportsignal();
+            ReleaseSemaphore(&portsema);
+            AwebLog("task","Waitformsg yield foreign pending=%ld",npend);
+            Delay(1);
+         }
+         else
+            ReleaseSemaphore(&portsema);
+      }
    }
 }
 
@@ -512,6 +604,15 @@ static long abandoned_tasks;
 
 long Taskabandonedcount(void)
 {  return abandoned_tasks;
+}
+
+long Taskportpending(void)
+{  long n;
+   if(!taskport) return 0;
+   ObtainSemaphore(&portsema);
+   n=Counttaskportmsgs();
+   ReleaseSemaphore(&portsema);
+   return n;
 }
 
 /* Stop the subtask.
@@ -555,7 +656,11 @@ static BOOL Stoptask(struct Atask *task,BOOL async)
          treq->tr_time.tv_secs=0;
          treq->tr_time.tv_micro=20000; /* 1 VBlank tick ≈20ms */
          SendIO((struct IORequest *)treq);
+         AwebLog("task","block: ENTER StoptaskWait task=%p ticks=%ld",
+            task,ticks_left);
          mask=Wait((1<<taskport->mp_SigBit)|(1<<semaport->mp_SigBit)|(1<<tport->mp_SigBit));
+         AwebLog("task","block: LEAVE StoptaskWait task=%p mask=%08lx",
+            task,(unsigned long)mask);
          if(mask&(1<<semaport->mp_SigBit))
          {  if((msg=(struct SemaphoreMessage *)GetMsg(semaport))
             && msg->ssm_Semaphore==&task->runsema)
@@ -702,27 +807,38 @@ static void Messagetask(struct Atask *task,struct Amessage *amsg,USHORT flags,
 /* Process replied message queue */
 static void Processtask(void)
 {  struct Ataskmsg *atm;
-/*
-   struct List list;
-   NewList(&list);
-   while(atm=(struct Ataskmsg *)GetMsg(taskport))
-   {  AddTail(&list,atm);
-   }
-   while(atm=(struct Ataskmsg *)RemHead(&list))
-   {  Processreply(atm);
-   }
-*/
+   long pending;
+   ULONG sigbit;
 
-   /* Process one message; then if another one is waiting set our signal again */
-   if(atm=(struct Ataskmsg *)GetMsg(taskport))
-   {  Processreply(atm);
-   }
+   /*
+    * One message per wake (AWeb3).  Draining the whole queue during a fast
+    * HTML AOURL_Data flood monopolized the main process — Intuition input
+    * never ran and the FOUC window looked hard-locked until quit.
+    * Stylesheet tasks must not sync-WaitPort for UI status before Perform
+    * (see http_amihttp.c); that is what lets them progress between wakes.
+    */
+   sigbit=1UL<<taskport->mp_SigBit;
    ObtainSemaphore(&portsema);
-   if(taskport->mp_MsgList.lh_Head->ln_Succ)
+   pending=Counttaskportmsgs();
+   ReleaseSemaphore(&portsema);
+   AwebLog("task","Processtask wake pending=%ld sigbit=%lu sigrecvd=%08lx",
+      pending,(unsigned long)taskport->mp_SigBit,
+      (unsigned long)SetSignal(0,0));
+   if(atm=(struct Ataskmsg *)GetMsg(taskport))
+   {  AwebLog("task","loop: GetMsg msg=%p sender=%p flags=0x%04x",
+         atm,atm->task,(unsigned)atm->flags);
+      Processreply(atm);
+   }
+   else
+      AwebLog("task","loop: GetMsg empty (spurious wake?)");
+   ObtainSemaphore(&portsema);
+   pending=Counttaskportmsgs();
+   if(pending>0)
    {  Setportsignal();
+      AwebLog("task","Processtask rearm pending=%ld",pending);
    }
    ReleaseSemaphore(&portsema);
-
+   (void)sigbit;
 }
 
 /* Do dispose this task. */
@@ -812,7 +928,7 @@ static struct Atask *Newtask(struct Amset *ams)
    {  ADDTAIL(&tasks,task);
       InitSemaphore(&task->sema);
       InitSemaphore(&task->runsema);
-      task->stacksize=20000;
+      task->stacksize=Mainprocessstacksize();
       task->state=TSKS_NEW;
       Settask(task,ams);
    }
@@ -895,11 +1011,13 @@ BOOL Installtask(void)
 {  NEWLIST(&tasks);
    InitSemaphore(&startsema);
    InitSemaphore(&portsema);
+   /* Capture main stack before any AOTP_TASK is created. */
+   mainproc=(struct Process *)FindTask(NULL);
+   main_stacksize=Measuremainstack();
    if(!(taskport=CreateMsgPort())) return FALSE;
    if(!(semaport=CreateMsgPort())) return FALSE;
    Setprocessfun(taskport->mp_SigBit,Processtask);
    if(!Amethod(NULL,AOM_INSTALL,AOTP_TASK,Dispatch)) return FALSE;
-   mainproc=(struct Process *)FindTask(NULL);
    return TRUE;
 }
 

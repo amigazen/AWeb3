@@ -23,9 +23,9 @@
 #define BETARELEASENR "200APL"
 #define BETALIBREVISION 200
 
-#define FULLRELEASE "3.6"
-#define FULLLIBVERSION 3
-#define FULLLIBREVISION 6
+#define FULLRELEASE "5.0"
+#define FULLLIBVERSION 5
+#define FULLLIBREVISION 0
 
 /*-----------------------------------------------------------------------*/
 

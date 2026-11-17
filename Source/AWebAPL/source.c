@@ -30,6 +30,7 @@
 #include "plugin.h"
 #include "fetch.h"
 #include "info.h"
+#include "gocopy.h"
 #include <proto/exec.h>
 #include <proto/dos.h>
 #include <proto/utility.h>
@@ -332,12 +333,46 @@ static void Adddriver(struct Source *src,UBYTE *data,long length)
       }
       src->sdtype=src->cdtype=0;
       switch(drt)
-      {  case MIMEDRV_DOCUMENT:
-            src->sdtype=AOTP_DOCSOURCE;
-            src->cdtype=AOTP_DOCUMENT;
+      {                 case MIMEDRV_DOCUMENT:
+            /* AWebGo: prefer Go for every HTML document MIME when ready.
+             * Do not require type still equal "text/html" — Checkmimetype
+             * used to clear UTF-8 pages and a later sniff still returns
+             * MIMEDRV_DOCUMENT; the old type&&text/html gate then selected
+             * classic, which blocked cdn.jsdelivr.net stylesheets. */
+            /* FRAMESET documents stay on the classic driver — Go paints
+             * NOFRAMES only until a Go frameset host exists.  Sniff the
+             * first data chunk for <frameset. */
+            {  BOOL frameset=FALSE;
+               long si;
+               if(data && length>=9)
+               {  for(si=0;si+9<=length;si++)
+                  {  UBYTE c0=data[si];
+                     if(c0!='<' ) continue;
+                     if((data[si+1]|0x20)=='f' && (data[si+2]|0x20)=='r' &&
+                        (data[si+3]|0x20)=='a' && (data[si+4]|0x20)=='m' &&
+                        (data[si+5]|0x20)=='e' && (data[si+6]|0x20)=='s' &&
+                        (data[si+7]|0x20)=='e' && (data[si+8]|0x20)=='t')
+                     {  frameset=TRUE; break; }
+                  }
+               }
+               if(Godriversready() && !frameset)
+               {  src->sdtype=AOTP_GOSOURCE;
+                  src->cdtype=AOTP_GOCOPY;
+               }
+               else
+               {  src->sdtype=AOTP_DOCSOURCE;
+                  src->cdtype=AOTP_DOCUMENT;
+               }
+            }
             break;
          case MIMEDRV_IMAGE:
-            src->sdtype=AOTP_IMGSOURCE;
+            /* Prefer mediatypes for any picture MIME it advertised this session. */
+            if(type && Mtimgsourcehandles(type))
+            {  src->sdtype=AOTP_MTIMGSOURCE;
+            }
+            else
+            {  src->sdtype=AOTP_IMGSOURCE;
+            }
             src->cdtype=AOTP_IMGCOPY;
             break;
          case MIMEDRV_SOUND:

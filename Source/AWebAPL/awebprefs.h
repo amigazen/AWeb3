@@ -24,9 +24,17 @@
 #ifndef AWEBPREFS_H
 #define AWEBPREFS_H
 
+/* JavaScript engine preference (Browserprefs.dojs).
+ * Prefs values 1/2 used to mean Fastidious/Omnivorous; they now select the
+ * engine: AWebJS (classic aweblib) vs QuickJS (Go document engine). */
 enum DOJS_TYPES
-{  DOJS_OFF,DOJS_11,DOJS_ALL
+{  DOJS_OFF = 0,
+   DOJS_AWEBJS,     /* classic AWebJS 1.x via awebjs.aweblib */
+   DOJS_QUICKJS     /* QuickJS via Go (quickjs.library / host static) */
 };
+/* Compat aliases for older sources / docs that still say 11 / ALL. */
+#define DOJS_11   DOJS_AWEBJS
+#define DOJS_ALL  DOJS_QUICKJS
 
 #define NRFONTS   7
 

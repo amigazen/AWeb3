@@ -29,6 +29,8 @@ extern BOOL Installapplication(void);
 extern BOOL Installscroller(void);
 extern BOOL Installdocsource(void);
 extern BOOL Installdocument(void);
+extern BOOL Installgosource(void);
+extern BOOL Installgocopy(void);
 extern BOOL Installdocext(void);
 extern BOOL Installbody(void);
 extern BOOL Installlink(void);
@@ -65,9 +67,15 @@ extern BOOL Installwhiswindow(void);
 extern BOOL Installfilereq(void);
 extern BOOL Installsaveas(void);
 extern BOOL Installimgsource(void);
+extern BOOL Installmtimgsource(void);
+extern BOOL Mtimgsourceavailable(void);
+extern BOOL Mtimgsourcehandles(UBYTE *mime);
 extern BOOL Installimgcopy(void);
 extern BOOL Installpopup(void);
 extern void Closeopenpopups(void);
+extern BOOL InitBulletFont(void);
+extern void FreeBulletFont(void);
+extern void AwebCloseBrowserFont(struct TextFont *tf);
 extern BOOL Installextprog(void);
 extern BOOL Installnetstatwin(void);
 extern BOOL Installhotlist(void);
@@ -506,6 +514,10 @@ extern UBYTE *Rexxframeid(void *frame);
 /*-----------------------------------------------------------------------*/
 /*-- framejs ------------------------------------------------------------*/
 /*-----------------------------------------------------------------------*/
+
+   /* Syncrequest alert/confirm used by awebjs and Go/QuickJS window.alert. */
+extern void AwebJsAlert(const char *prompt);
+extern BOOL AwebJsConfirm(const char *prompt);
 
    /* Run JavaScript program. Use frame's object if jthisp is NULL or points */
    /* to NULL. A pointer is used because the actual object may not yet exist */

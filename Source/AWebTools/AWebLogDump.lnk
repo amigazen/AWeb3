@@ -1,0 +1,8 @@
+# AWebLogDump link file
+
+AWebLogDump.o
+
+lib:amiga.lib
+lib:dos.lib
+
+TO AWebLogDump

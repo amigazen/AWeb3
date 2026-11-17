@@ -498,6 +498,8 @@ static long Loadurl(struct Url *url,struct Aumload *auml)
       url->movedto=NULL;
       url->flags&=~URLF_TEMPMOVED;
       url->flags&=~URLF_FETCHERROR;
+      /* Fresh network fetch: prior no-store must not stick forever. */
+      url->flags&=~URLF_VOLATILE;
    }
    else /* No reload */
    {  /* If we are temporarily moved, reset our movedto url now.
@@ -510,6 +512,18 @@ static long Loadurl(struct Url *url,struct Aumload *auml)
       }
       /* Find the resulting (movedto) url. */
       url=Finalurl(url);
+      /* Cancelwindowfetches / AUMST_CANCELFETCH mark the fetch cancelled but
+       * leave url->fetch set until the task stops.  Treat those as gone so
+       * history Back cannot hijack a dead fetch (no driver, no Displaycopy). */
+      if(url->fetch && Agetattr(url->fetch,AOFCH_Cancel))
+      {  Clearobject(&url->fetch);
+      }
+      if(url->rfetch && Agetattr(url->rfetch,AOFCH_Cancel))
+      {  Clearobject(&url->rfetch);
+      }
+      if(url->vfetch && Agetattr(url->vfetch,AOFCH_Cancel))
+      {  Clearobject(&url->vfetch);
+      }
       /* Only fetch if no fetch is going on */
       if(!url->fetch && !url->rfetch && !url->vfetch)
       {  /* Set the condition flags */
@@ -610,6 +624,7 @@ static long Loadurl(struct Url *url,struct Aumload *auml)
          AOFCH_Url,url,
          AOFCH_Cache,TRUE,
          AOFCH_Name,Agetattr(url->cache,AOCAC_Name),
+         AOFCH_Loadflags,auml->flags,
          AOFCH_Imagefetch,BOOLVAL(auml->flags&AUMLF_IMAGE),
          AOFCH_Windowkey,Agetattr(window,AOWIN_Key),
          TAG_END);
@@ -762,6 +777,29 @@ static UBYTE *Urlcontenttype(struct Url *url)
    return type;
 }
 
+/* Record the final URL after amihttp followed redirects in-process.
+ * Unlike Moveurl, keep the current source/body — only the address (and
+ * therefore document-base relative resolution) changes.
+ * Do not Notifychilds AOWIN_Activeurl here: this runs via sync
+ * Updatetaskattrs from Httptask before the body is read; swapping the
+ * window Activeurl under a live retrieve tore down navigation state and
+ * crashed concurrent asset fetches.  Urladdress / Getbaseurl already
+ * walk movedto. */
+static void Retargeturl(struct Url *url,UBYTE *newurl)
+{  struct Url *dest;
+   if(!url || !newurl || !*newurl) return;
+   dest=Findurl(url->url,newurl,0);
+   if(!dest || dest==url) return;
+   url->movedto=dest;
+   if(Movedtoloop(url))
+   {  url->movedto=NULL;
+      return;
+   }
+   /* Permanent for Urladdress / Getbaseurl (trailing-slash directory hops). */
+   url->flags&=~URLF_TEMPMOVED;
+   Urlvisited(url);
+}
+
 /* Move this url. */
 static void Moveurl(struct Url *url,UBYTE *newurl,BOOL temp,BOOL seeother,void *fetch)
 {  ULONG loadflags=0;
@@ -784,14 +822,16 @@ static void Moveurl(struct Url *url,UBYTE *newurl,BOOL temp,BOOL seeother,void *
    if(postmsg && strchr(newurl,'?')) postmsg=NULL;
    if(url->movedto=Findurl(url->url,newurl,postmsg?-1:0))
    {  if(!Movedtoloop(url))
-      {  if(temp)
+      {           if(temp)
          {  url->flags|=URLF_TEMPMOVED;
             /* Temporarily moved URLs should not be cached - clear cache */
             Clearobject(&url->cache);
          }
          else url->flags&=~URLF_TEMPMOVED;
-         /* Redirects with query strings should always refresh to avoid
-          * showing stale cached content when query parameters change */
+         /* Always refetch the redirect target.  An in-memory source for that
+          * URL is from an earlier navigation and is stale once a redirect
+          * lands here (Set-Cookie on 302, auth walls, POST→GET, etc.).
+          * Query-string targets are also marked volatile. */
          if(strchr(newurl,'?'))
          {  Asetattrs(url->movedto,
                AOURL_Volatile,TRUE,
@@ -808,6 +848,7 @@ static void Moveurl(struct Url *url,UBYTE *newurl,BOOL temp,BOOL seeother,void *
          /* In case of multipart data, the loadflags are already set ok. Just use
           * mpd instead of postmsg */
          /* For redirects, set referer to the original URL (the one that redirected) */
+         loadflags|=AUMLF_RELOAD;
          Auload(url->movedto,loadflags,url,
             mpd?(UBYTE *)mpd:postmsg,NULL);
          if(url->ssource)
@@ -933,6 +974,9 @@ static void Srcupdatefetch(struct Url *url,struct Amsrcupdate *ams,BOOL cache)
             Moveurl(url,(UBYTE *)tag->ti_Data,TRUE,TRUE,ams->fetch);
             Urlvisited(url);
             break;
+         case AOURL_Retarget:
+            Retargeturl(url,(UBYTE *)tag->ti_Data);
+            break;
          case AOURL_Terminate:
             terminate=TRUE;
             url->flags|=URLF_VERIFIED;
@@ -983,7 +1027,10 @@ static void Srcupdatefetch(struct Url *url,struct Amsrcupdate *ams,BOOL cache)
             break;
          case AOURL_Nocache:
             if(tag->ti_Data)
-            {  Clearobject(&url->cache);
+            {  /* no-store / no-cache: drop disk cache and do not reuse this
+                * response's in-memory source on the next navigation. */
+               Clearobject(&url->cache);
+               url->flags|=URLF_VOLATILE;
             }
             break;
       }
@@ -1381,7 +1428,41 @@ void *Findurlloadnr(long loadnr)
 }
 
 UBYTE *Makeabsurl(UBYTE *base,UBYTE *url)
-{  Buildabsurl(base?base:NULLSTRING,url);
+{  long len;
+   BOOL google_host;
+   BOOL want_gbv;
+
+   Buildabsurl(base?base:NULLSTRING,url);
+   /*
+    * Google's default SERP is a JS shell with no visible results in AWeb.
+    * gbv=1 requests the HTML results layout (corpus/google_serp.html).
+    * Also catch /webhp and bare ?q= home searches, not only /search.
+    */
+   google_host=BOOLVAL(
+      strstr((char *)absurl,"://www.google.")!=NULL
+      || strstr((char *)absurl,"://google.")!=NULL
+      || strstr((char *)absurl,"://encrypted.google.")!=NULL
+      || strstr((char *)absurl,"://images.google.")!=NULL
+      || strstr((char *)absurl,"://www.google.com.")!=NULL);
+   want_gbv=FALSE;
+   if(google_host && !strstr((char *)absurl,"gbv="))
+   {  if(strstr((char *)absurl,"/search")
+         || strstr((char *)absurl,"/webhp")
+         || strstr((char *)absurl,"?q=")
+         || strstr((char *)absurl,"&q=")
+         || strstr((char *)absurl,"?query=")
+         || strstr((char *)absurl,"&query="))
+         want_gbv=TRUE;
+   }
+   if(want_gbv)
+   {  len=(long)strlen((char *)absurl);
+      if(len>0 && len<(long)sizeof(absurl)-8)
+      {  if(strchr((char *)absurl,'?'))
+            strcat((char *)absurl,"&gbv=1");
+         else
+            strcat((char *)absurl,"?gbv=1");
+      }
+   }
    return Dupstr(absurl,-1);
 }
 

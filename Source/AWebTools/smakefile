@@ -10,7 +10,16 @@
 
 #-----------------------------------------------------------------------------
 
-all:        AWGet
+all:        AWGet AWebLogDump
+
+#- AWebLogDump - external hang dump (reads AWeb.Diag) ---------------------
+
+AWebLogDump: AWebLogDump.o AWebLogDump.lnk
+   slink with AWebLogDump.lnk
+
+AWebLogDump.o: AWebLogDump.c /AWebAPL/aweblogdiag.h
+   @echo "        Compiling $*..."
+   @sc $(DEBUG) idir=/AWebAPL MemorySize=h IdentifierLength=100 $*.c
 
 #- AWGet - HTTP/Network testing tool --------------------------------------
 
@@ -62,6 +71,7 @@ author.o:   /AWebAPL/author.c /AWebAPL/aweb.h /AWebAPL/authorlib.h
 clean:
    @echo "        Cleaning AWebTools..."
    @delete AWGet.o
+   @delete AWebLogDump.o
    @delete http.o
    @delete awebamitcp.o
    @delete awebtcp.o
@@ -70,4 +80,5 @@ clean:
    @delete tcperr.o
    @delete nameserv.o
    @delete author.o
-   @delete AWGet 
+   @delete AWGet
+   @delete AWebLogDump

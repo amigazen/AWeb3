@@ -17,9 +17,9 @@
 
 /**********************************************************************
  *
- * http_amihttp.c - AWeb4 HTTP/HTTPS fetch via amihttp.library
+ * http_amihttp.c - AWeb HTTP/HTTPS fetch via amihttp.library
  *
- * Replaces http.c when building the aweb4 smake target. TLS for HTTP
+ * Replaces http.c for the AWebGo aweb target (AWEB4 always on). TLS for HTTP
  * is handled inside amihttp; gemini/mail and other protocols still use
  * amissl.c via awebtcp.c.
  *
@@ -67,8 +67,7 @@
 
 /*
  * Library bases and socket swap state for #pragma libcall (proto/amihttp.h,
- * proto/bsdsocket.h) and amissl.c.  Classic builds define these in http.c;
- * aweb4 links http_amihttp.o instead.
+ * proto/bsdsocket.h) and amissl.c.  AWebGo links this module instead of http.c.
  */
 struct Library *HttpBase;
 struct Library *SocketBase;
@@ -108,12 +107,29 @@ struct Http4TxnCtx
    ULONG serverdate;
 };
 
+/* Final URL while HTSA_FOLLOW_REDIRECTS absorbs 3xx inside Perform(). */
+struct Http4RedirectState
+{
+   UBYTE *final_url;   /* Dupstr of last joined hop; caller FREEs */
+};
+
 static struct HttpCookieJar *Http4CookieJar;
 static struct Hook Http4CertHook;
 static struct Hook Http4CookieReqHook;
 static struct Hook Http4CookieRespHook;
 static struct Hook Http4MpostHook;
 static struct Http4MpostState Http4MpostState;
+/*
+ * Cookie request hook must leave hcr_Value valid until CallHookPkt returns
+ * and amihttp ht_strdup's it.  A stack buffer is already gone by then
+ * (wild free / heap corruption on exit).  Rotate a few static slots so
+ * concurrent Httptasks do not overwrite a buffer still being strdup'd.
+ */
+#define HTTP4_COOKIE_REQ_SLOTS  8
+static UBYTE Http4CookieReqBufs[HTTP4_COOKIE_REQ_SLOTS][4096];
+static ULONG Http4CookieReqNext;
+static struct SignalSemaphore Http4CookieReqSema;
+static BOOL Http4CookieReqSemaInit;
 
 /*
  * Retrieve subprocesses share the browser address space (CreateNewProc).
@@ -124,8 +140,10 @@ static struct Http4MpostState Http4MpostState;
  * enable cross-Httptask keep-alive (HTSA_TASK_SERIAL / shared SocketBase):
  * pooled socket fds are tied to the bsdsocket handle that created them.
  *
- * Redirect chains (301/302/…) are followed inside one Httptask via
- * HTSA_FOLLOW_REDIRECTS so fetch.c does not spawn a second retrieve task.
+ * Redirects are NOT absorbed by HTSA_FOLLOW_REDIRECTS: Perform returns the
+ * 3xx and we emit AOURL_Movedto so Moveurl retargets the Url (document base)
+ * before the second retrieve.  Absorbing left Getbaseurl on the old host
+ * (amiupdate.net assets 404 while the HTML body came from codebench).
  * HTSA_KEEPALIVE stays within this task; CloseIdleKeepAliveConnections()
  * runs before a_cleanup() so pooled fds are not left on a closing handle.
  */
@@ -192,10 +210,18 @@ static void Http4_fill_content_type(struct Fetchdriver *fd, struct Http4TxnCtx *
 static BOOL Http4_fetch_once(struct Fetchdriver *fd, struct HttpSession *session,
    UBYTE **url_inout, struct Authorize **auth_inout, struct Authorize **prxauth_inout,
    BOOL *use_proxy, long *status_out);
-static ULONG Http4_cert_hook(struct Hook *hook, APTR obj, APTR msg);
-static ULONG Http4_cookie_request_hook(struct Hook *hook, APTR obj, APTR msg);
-static ULONG Http4_cookie_response_hook(struct Hook *hook, APTR obj, APTR msg);
-static ULONG Http4_mpost_hook(struct Hook *hook, APTR obj, APTR msg);
+static ULONG __saveds __asm Http4_cert_hook(register __a0 struct Hook *hook,
+   register __a2 APTR obj, register __a1 APTR msg);
+static ULONG __saveds __asm Http4_redirect_hook(register __a0 struct Hook *hook,
+   register __a2 APTR obj, register __a1 APTR msg);
+static ULONG __saveds __asm Http4_cookie_request_hook(
+   register __a0 struct Hook *hook, register __a2 APTR obj,
+   register __a1 APTR msg);
+static ULONG __saveds __asm Http4_cookie_response_hook(
+   register __a0 struct Hook *hook, register __a2 APTR obj,
+   register __a1 APTR msg);
+static ULONG __saveds __asm Http4_mpost_hook(register __a0 struct Hook *hook,
+   register __a2 APTR obj, register __a1 APTR msg);
 
 #ifndef DEMOVERSION
 static BOOL Http4_formwarn(void)
@@ -206,7 +232,7 @@ static BOOL Http4_formwarn(void)
 }
 #endif
 
-static UBYTE Http4DefaultUa[128];
+static UBYTE Http4DefaultUa[256];
 static BOOL Http4DefaultUaInit;
 
 static UBYTE *
@@ -215,21 +241,21 @@ Http4_useragent(void)
 #ifndef DEMOVERSION
    ObtainSemaphore(&prefssema);
    if (prefs.network.spoofid && prefs.network.spoofid[0]) {
-      static UBYTE buf[128];
-      sprintf((char *)buf, "Mozilla/4.0 (compatible; %s)", prefs.network.spoofid);
+      static UBYTE buf[256];
+      /* Match http.c: chooser / prefs value is the full User-Agent string.
+       * Do not wrap non-Mozilla tokens — Anubis challenges any UA containing
+       * "Mozilla", and an Amiga-native spoof must stay Mozilla-free. */
+      strcpy((char *)buf, (char *)prefs.network.spoofid);
       ReleaseSemaphore(&prefssema);
       return buf;
    }
    ReleaseSemaphore(&prefssema);
 #endif
    if (!Http4DefaultUaInit) {
-      /*
-       * Modern Chrome-like UA for AWeb4; many sites (e.g. Google) serve a stub
-       * page to legacy Mozilla/4.0.  Prefs spoof ID still overrides this.
-       */
+      /* Same default as http.c — no Chrome/WebKit tokens (Google mobile/SPA). */
       sprintf((char *)Http4DefaultUa,
-         "Mozilla/5.0 (compatible; AWeb/%s; %s) AppleWebKit/537.36 Chrome/120.0.0.0",
-         awebversion, Awebosversion());
+         "Mozilla/5.0 (%s; compatible; AWebGo/%s)",
+         Awebosversion(), awebversion);
       Http4DefaultUaInit = TRUE;
    }
    return Http4DefaultUa;
@@ -371,6 +397,10 @@ Http4_init_library(void)
    }
    Http4MpostHook.h_Entry = (HOOKFUNC)Http4_mpost_hook;
    Http4MpostHook.h_Data = (APTR)&Http4MpostState;
+   if (!Http4CookieReqSemaInit) {
+      InitSemaphore(&Http4CookieReqSema);
+      Http4CookieReqSemaInit = TRUE;
+   }
    Http4CookieReqHook.h_Entry = (HOOKFUNC)Http4_cookie_request_hook;
    Http4CookieRespHook.h_Entry = (HOOKFUNC)Http4_cookie_response_hook;
    Http4CookieJar = NewHttpCookieJar(
@@ -529,9 +559,9 @@ Http4_apply_cc(struct Fetchdriver *fd, struct Http4TxnCtx *ctx)
    nowtoday = Today();
    if (ctx->cc_accum.saw_positive_max_age && ctx->cc_accum.min_max_age > 0) {
       exp = nowtoday + (ULONG)ctx->cc_accum.min_max_age;
-      Updatetaskattrs(AOURL_Expires, exp, TAG_END);
+      Updatetaskattrs(AOTSK_Async, TRUE, AOURL_Expires, exp, TAG_END);
    } else if (ctx->cc_accum.must_revalidate && !ctx->got_expires && ctx->serverdate) {
-      Updatetaskattrs(AOURL_Expires, nowtoday, TAG_END);
+      Updatetaskattrs(AOTSK_Async, TRUE, AOURL_Expires, nowtoday, TAG_END);
    }
 }
 
@@ -539,7 +569,6 @@ static void
 Http4_process_header(struct Fetchdriver *fd, struct Http4TxnCtx *ctx,
    STRPTR name, STRPTR value)
 {
-   UBYTE line[HTTP4_HDRLINE_MAX];
    UBYTE *p;
    UBYTE *q;
    UBYTE *type_start;
@@ -555,40 +584,34 @@ Http4_process_header(struct Fetchdriver *fd, struct Http4TxnCtx *ctx,
    if (name == NULL || value == NULL) {
       return;
    }
-   if ((long)strlen((char *)name) + (long)strlen((char *)value) + 4 >= HTTP4_HDRLINE_MAX) {
-      return;
-   }
-   sprintf((char *)line, "%s: %s", name, value);
-   Updatetaskattrs(AOURL_Header, line, TAG_END);
+   /*
+    * No per-line AOURL_Header WaitPort (serialized behind HTML AOURL_Data).
+    * Scalar cache/type attrs are async so stylesheet tasks reach read_body
+    * while the document body is still streaming.
+    */
 
    if (STRNIEQUAL(name, "Date", 4) && name[4] == '\0') {
       ctx->serverdate = Scandate(value);
       fd->serverdate = ctx->serverdate;
-      Updatetaskattrs(AOURL_Serverdate, ctx->serverdate, TAG_END);
+      Updatetaskattrs(AOTSK_Async, TRUE, AOURL_Serverdate, ctx->serverdate, TAG_END);
    } else if (STRNIEQUAL(name, "Last-Modified", 13) && name[13] == '\0') {
-      Updatetaskattrs(AOURL_Lastmodified, Scandate(value), TAG_END);
+      Updatetaskattrs(AOTSK_Async, TRUE, AOURL_Lastmodified, Scandate(value), TAG_END);
    } else if (STRNIEQUAL(name, "Expires", 7) && name[7] == '\0') {
       ctx->got_expires = TRUE;
-      Updatetaskattrs(AOURL_Expires, Scandate(value), TAG_END);
+      Updatetaskattrs(AOTSK_Async, TRUE, AOURL_Expires, Scandate(value), TAG_END);
    } else if (STRNIEQUAL(name, "Pragma", 6) && name[6] == '\0') {
       for (p = value; *p && isspace((int)(unsigned char)*p); p++) {
          ;
       }
       if (STRNIEQUAL(p, "no-cache", 8)) {
-         Updatetaskattrs(AOURL_Nocache, TRUE, TAG_END);
+         Updatetaskattrs(AOTSK_Async, TRUE, AOURL_Nocache, TRUE, TAG_END);
       }
    } else if (STRNIEQUAL(name, "Cache-Control", 13) && name[13] == '\0') {
       Http_cc_parse((UBYTE *)value, &linecc);
       Http_cc_merge(&ctx->cc_accum, &linecc);
       if (linecc.forbid_disk) {
-         Updatetaskattrs(AOURL_Nocache, TRUE, TAG_END);
+         Updatetaskattrs(AOTSK_Async, TRUE, AOURL_Nocache, TRUE, TAG_END);
       }
-   } else if (STRNIEQUAL(name, "Content-Length", 14) && name[14] == '\0') {
-      long clen;
-
-      clen = 0;
-      sscanf(value, " %ld", &clen);
-      Updatetaskattrs(AOURL_Contentlength, clen, TAG_END);
    } else if (STRNIEQUAL(name, "Content-Type", 12) && name[12] == '\0') {
       /*
        * Parse type/subtype and optional charset without writing into value
@@ -664,7 +687,8 @@ Http4_process_header(struct Fetchdriver *fd, struct Http4TxnCtx *ctx,
       strncpy((char *)ctx->content_type, (char *)mimetype, sizeof(ctx->content_type) - 1);
       ctx->content_type[sizeof(ctx->content_type) - 1] = '\0';
       if (!prefs.network.ignoremime && ctx->content_type[0]) {
-         Updatetaskattrs(AOURL_Contenttype, ctx->content_type, TAG_END);
+         Updatetaskattrs(AOTSK_Async, TRUE,
+            AOURL_Contenttype, ctx->content_type, TAG_END);
       }
    } else if (STRNIEQUAL(name, "ETag", 4) && name[4] == '\0') {
       for (p = value; *p && isspace((int)(unsigned char)*p); p++) {
@@ -673,18 +697,21 @@ Http4_process_header(struct Fetchdriver *fd, struct Http4TxnCtx *ctx,
       for (q = p; *q && !isspace((int)(unsigned char)*q) && *q != ';'; q++) {
          ;
       }
-      *q = '\0';
-      if ((long)(q - p) > 63) {
-         p[63] = '\0';
+      l = (long)(q - p);
+      if (l > 63) {
+         l = 63;
       }
-      Updatetaskattrs(AOURL_Etag, p, TAG_END);
       if (fd->etag) {
          FREE(fd->etag);
       }
-      fd->etag = Dupstr(p, -1);
+      fd->etag = Dupstr(p, l);
+      if (fd->etag) {
+         Updatetaskattrs(AOTSK_Async, TRUE, AOURL_Etag, fd->etag, TAG_END);
+      }
    } else if (STRNIEQUAL(name, "Set-Cookie", 10) && name[10] == '\0') {
       /* Storecookie runs from HTCJ_RESPONSE_HOOK during Perform. */
    } else if (STRNIEQUAL(name, "Refresh", 7) && name[7] == '\0') {
+      /* Sync: value points into txn headers until DisposeHttpTransaction. */
       Updatetaskattrs(AOURL_Clientpull, value, TAG_END);
    }
 }
@@ -696,21 +723,54 @@ Http4_process_headers(struct Fetchdriver *fd, struct HttpTransaction *txn,
    ULONG i;
    STRPTR name;
    STRPTR value;
+   LONG clen;
 
    for (i = 0; HttpTransactionRespHeaderByIndex(txn, i, &name, &value); i++) {
       Http4_process_header(fd, ctx, name, value);
    }
    Http4_apply_cc(fd, ctx);
+   /*
+    * Progress total must be decoded-body size.  amihttp returns -1 from
+    * GetContentLength when Content-Encoding is active (or length unknown /
+    * chunked), so clear the total and show "Bytes read: N" without a
+    * misleading denominator — same policy as classic http.c gzip handling.
+    */
+   clen = HttpTransactionGetContentLength(txn);
+   if (clen >= 0) {
+      Updatetaskattrs(AOTSK_Async, TRUE, AOURL_Contentlength, (ULONG)clen, TAG_END);
+   } else {
+      Updatetaskattrs(AOTSK_Async, TRUE, AOURL_Contentlength, 0, TAG_END);
+   }
 }
 
-static ULONG
-Http4_cookie_request_hook(struct Hook *hook, APTR obj, APTR msg)
+/* True if Cookie header body still carries an Anubis wall cookie. */
+static BOOL
+Http4_cookie_has_anubis(UBYTE *val)
+{
+   UBYTE *p;
+
+   if (val == NULL) {
+      return FALSE;
+   }
+   for (p = val; *p; p++) {
+      if (STRNIEQUAL(p, "techaro.lol-anubis-", 18)) {
+         return TRUE;
+      }
+   }
+   return FALSE;
+}
+
+static ULONG __saveds __asm
+Http4_cookie_request_hook(register __a0 struct Hook *hook,
+   register __a2 APTR obj, register __a1 APTR msg)
 {
    struct HttpHookCookieRequest *req;
    UBYTE *cookies;
    UBYTE *val;
    UBYTE *p;
-   UBYTE cookie_val[4096];
+   UBYTE *slot;
+   ULONG idx;
+   BOOL anubis;
 
    (void)hook;
    (void)obj;
@@ -719,9 +779,8 @@ Http4_cookie_request_hook(struct Hook *hook, APTR obj, APTR msg)
       return 0;
    }
    req->hcr_Value = NULL;
-   if (!prefs.network.cookies) {
-      return 0;
-   }
+   /* COOKIES_NEVER normally blocks send; Anubis verification cookies are
+    * still required for pass-challenge (server returns 500 cookies_disabled). */
    cookies = Findcookies(req->hcr_Url, req->hcr_Secure);
    if (cookies == NULL) {
       return 0;
@@ -738,17 +797,32 @@ Http4_cookie_request_hook(struct Hook *hook, APTR obj, APTR msg)
       *p = '\0';
       p--;
    }
+   anubis = Http4_cookie_has_anubis(val);
+   if (!prefs.network.cookies && !anubis) {
+      FREE(cookies);
+      return 0;
+   }
    if (*val) {
-      strncpy((char *)cookie_val, (char *)val, sizeof(cookie_val) - 1);
-      cookie_val[sizeof(cookie_val) - 1] = '\0';
-      req->hcr_Value = (STRPTR)cookie_val;
+      ObtainSemaphore(&Http4CookieReqSema);
+      idx = Http4CookieReqNext % HTTP4_COOKIE_REQ_SLOTS;
+      Http4CookieReqNext++;
+      slot = Http4CookieReqBufs[idx];
+      strncpy((char *)slot, (char *)val, 4095);
+      slot[4095] = '\0';
+      req->hcr_Value = (STRPTR)slot;
+      ReleaseSemaphore(&Http4CookieReqSema);
+      if (anubis) {
+         AwebLog("cookie", "send anubis url=%s",
+            req->hcr_Url ? req->hcr_Url : (UBYTE *)"(null)");
+      }
    }
    FREE(cookies);
    return (req->hcr_Value != NULL) ? 1UL : 0UL;
 }
 
-static ULONG
-Http4_cookie_response_hook(struct Hook *hook, APTR obj, APTR msg)
+static ULONG __saveds __asm
+Http4_cookie_response_hook(register __a0 struct Hook *hook,
+   register __a2 APTR obj, register __a1 APTR msg)
 {
    struct HttpHookCookieResponse *resp;
    ULONG sd;
@@ -799,11 +873,13 @@ Http4_configure_session(struct HttpSession *session, struct Fetchdriver *fd,
    n++;
    tags[n].ti_Tag = HTSA_FOLLOW_REDIRECTS;
    /*
-    * Follow inside one Httptask/Opentcp() session (avoids a second retrieve
-    * subprocess and duplicate TLS setup for www→bare-host redirects).
-    * fetch.c still handles AOURL_Movedto when a redirect cannot be followed.
+    * Do NOT absorb 3xx inside Perform.  When FOLLOW was TRUE, amiupdate.net
+    * returned the codebench body as status 200 but AOURL_Retarget never ran
+    * (HTHK_REDIRECT hook never recorded the hop — no "redirect hop" log),
+    * so relative CSS/images stayed on amiupdate.net and 404'd.  Hand 3xx to
+    * fetch.c via AOURL_Movedto so Moveurl retargets the Url object first.
     */
-   tags[n].ti_Data = (ULONG)TRUE;
+   tags[n].ti_Data = (ULONG)FALSE;
    n++;
    tags[n].ti_Tag = HTSA_MAX_REDIRECTS;
    tags[n].ti_Data = (ULONG)HTTP4_MAX_REDIRECTS;
@@ -1019,14 +1095,18 @@ Http4_read_body(struct Fetchdriver *fd, struct HttpTransaction *txn,
 
    Http4_fill_content_type(fd, ctx);
    total = 0;
-   Tcpmessage(fd, TCPMSG_WAITING,
-      BOOLVAL(fd->flags & FDVF_SSL) ? (ULONG)"HTTPS" : (ULONG)"HTTP");
+   /* Async — same rationale as pre-Perform Netstatus (no WaitPort vs HTML). */
+   Updatetaskattrs(AOTSK_Async, TRUE, AOURL_Netstatus, NWS_WAIT, TAG_END);
+   Http4_debug("read_body: enter url=%s",
+      fd->name ? (char *)fd->name : "?");
    for (;;) {
       if (Checktaskbreak()) {
+         Http4_debug("read_body: break total=%ld", total);
          return FALSE;
       }
       n = HttpTransactionReadBody(txn, fd->block, (ULONG)fd->blocksize);
       if (n < 0) {
+         Http4_debug("read_body: err total=%ld", total);
          Updatetaskattrs(AOURL_Error, TRUE, TAG_END);
          return FALSE;
       }
@@ -1034,6 +1114,10 @@ Http4_read_body(struct Fetchdriver *fd, struct HttpTransaction *txn,
          break;
       }
       total += n;
+      /* Milestone every ~32KB so a lock during sync Data shows progress. */
+      if ((total & 0x7fffL) < n) {
+         Http4_debug("read_body: total=%ld chunk=%ld", total, n);
+      }
       if (ctx->content_type[0]) {
          Updatetaskattrs(
             AOURL_Data, fd->block,
@@ -1047,11 +1131,13 @@ Http4_read_body(struct Fetchdriver *fd, struct HttpTransaction *txn,
             TAG_END);
       }
    }
+   Http4_debug("read_body: done total=%ld", total);
    return TRUE;
 }
 
-static ULONG
-Http4_cert_hook(struct Hook *hook, APTR obj, APTR msg)
+static ULONG __saveds __asm
+Http4_cert_hook(register __a0 struct Hook *hook,
+   register __a2 APTR obj, register __a1 APTR msg)
 {
    struct HttpHookCertVerify *cv;
    struct HttpSslPeerCert cert;
@@ -1082,8 +1168,62 @@ Http4_cert_hook(struct Hook *hook, APTR obj, APTR msg)
    return 0;
 }
 
-static ULONG
-Http4_mpost_hook(struct Hook *hook, APTR obj, APTR msg)
+/*
+ * Record each absorbed redirect hop so document-base relative URLs resolve
+ * against the final Location (amiupdate.net to amiupdate.codebench.co.uk).
+ * Without AOURL_Retarget, Getbaseurl stays on the pre-redirect address and
+ * relative image fetches 404 on the old host.
+ * Unused while HTSA_FOLLOW_REDIRECTS is FALSE; kept for Retarget if re-enabled.
+ */
+/* CallHookPkt: A0=hook, A2=object, A1=message — must match utility.library. */
+static ULONG __saveds __asm
+Http4_redirect_hook(register __a0 struct Hook *hook,
+   register __a2 APTR obj,
+   register __a1 APTR msg)
+{
+   struct HttpHookRedirect *hr;
+   struct Http4RedirectState *st;
+   STRPTR base;
+   STRPTR joined;
+   UBYTE *copy;
+
+   (void)obj;
+   hr = (struct HttpHookRedirect *)msg;
+   st = (struct Http4RedirectState *)(hook ? hook->h_Data : NULL);
+   if (hr == NULL) {
+      return 0;
+   }
+   hr->hrh_Follow = TRUE;
+   if (st == NULL || hr->hrh_ToUrl == NULL || hr->hrh_ToUrl[0] == '\0') {
+      return 0;
+   }
+   base = st->final_url;
+   if (base == NULL || base[0] == '\0') {
+      base = hr->hrh_FromUrl;
+   }
+   if (base == NULL || base[0] == '\0') {
+      return 0;
+   }
+   joined = HttpJoinUri((STRPTR)base, hr->hrh_ToUrl);
+   if (joined == NULL) {
+      return 0;
+   }
+   copy = Dupstr((UBYTE *)joined, -1);
+   Http4_free_pool_mem(joined);
+   if (copy == NULL) {
+      return 0;
+   }
+   if (st->final_url) {
+      FREE(st->final_url);
+   }
+   st->final_url = copy;
+   Http4_debug("redirect hop -> %s", (char *)copy);
+   return 0;
+}
+
+static ULONG __saveds __asm
+Http4_mpost_hook(register __a0 struct Hook *hook,
+   register __a2 APTR obj, register __a1 APTR msg)
 {
    struct HttpHookPostStream *ps;
    struct Http4MpostState *st;
@@ -1148,6 +1288,8 @@ Http4_fetch_once(struct Fetchdriver *fd, struct HttpSession *session,
 {
    struct HttpTransaction *txn;
    struct Http4TxnCtx ctx;
+   struct Http4RedirectState redir;
+   struct Hook redir_hook;
    STRPTR loc;
    STRPTR host;
    STRPTR authority;
@@ -1164,6 +1306,8 @@ Http4_fetch_once(struct Fetchdriver *fd, struct HttpSession *session,
    authority = NULL;
    loc = NULL;
    status = 0;
+   memset(&redir, 0, sizeof(redir));
+   memset(&redir_hook, 0, sizeof(redir_hook));
    ssl = BOOLVAL(fd->flags & FDVF_SSL);
    if (STRNIEQUAL(*url_inout, "https://", 8)) {
       ssl = TRUE;
@@ -1192,35 +1336,73 @@ Http4_fetch_once(struct Fetchdriver *fd, struct HttpSession *session,
       (fd->proxy && fd->proxy[0]) ? (char *)fd->proxy : "(none)",
       ssl ? 1 : 0);
 
+   Http4_debug("fetch_once: NewHttpTransaction...");
    txn = NewHttpTransaction(session);
    if (txn == NULL) {
       Http4_debug("NewHttpTransaction failed, HttpError=%ld", (long)HttpError());
       Updatetaskattrs(AOURL_Error, TRUE, TAG_END);
       return FALSE;
    }
+   Http4_debug("fetch_once: configure_txn...");
    if (!Http4_configure_txn(txn, fd, *url_inout, *auth_inout, *prxauth_inout)) {
       Http4_debug("Http4_configure_txn failed (form warn or header)");
       DisposeHttpTransaction(txn);
       return FALSE;
    }
 
-   Updatetaskattrs(AOURL_Netstatus, NWS_LOOKUP, TAG_END);
-   Tcpmessage(fd, TCPMSG_LOOKUP, (UBYTE *)host);
-   Updatetaskattrs(AOURL_Netstatus, NWS_CONNECT, TAG_END);
-   Tcpmessage(fd, TCPMSG_CONNECT,
-      ssl ? (ULONG)"HTTPS" : (ULONG)"HTTP", (ULONG)host);
+   /*
+    * UI status must not sync-WaitPort here.  While the HTML body loop is
+    * sync-WaitPort'ing every AOURL_Data chunk, a stylesheet task that
+    * Tcpmessage'd LOOKUP/CONNECT never reached Perform (en.wikipedia.org:
+    * FOUC then freeze for the rest of the download).  Async Netstatus is
+    * enough for the net-status gadget; skip the status-line strings.
+    */
+   Http4_debug("fetch_once: async Netstatus then Perform enter host=%s",
+      host ? (char *)host : "?");
+   Updatetaskattrs(AOTSK_Async, TRUE, AOURL_Netstatus, NWS_LOOKUP, TAG_END);
+   Updatetaskattrs(AOTSK_Async, TRUE, AOURL_Netstatus, NWS_CONNECT, TAG_END);
+   memset(&redir, 0, sizeof(redir));
+   redir_hook.h_Entry = (HOOKFUNC)Http4_redirect_hook;
+   redir_hook.h_Data = (APTR)&redir;
+   SetHttpTransactionHook(txn, (ULONG)HTHK_REDIRECT, &redir_hook);
+   Http4_debug("block: ENTER HttpTransactionPerform host=%s task=%p",
+      host ? (char *)host : "?", FindTask(NULL));
    rv = HttpTransactionPerform(txn);
+   Http4_debug("block: LEAVE HttpTransactionPerform host=%s rv=%ld",
+      host ? (char *)host : "?", (long)rv);
    status = HttpTransactionGetStatusCode(txn);
    err = HttpTransactionGetLastError(txn);
    *status_out = status;
+   /* Absorbed redirects leave status 200 with no Location — retarget the
+    * Url object so AOURL_Url / Getbaseurl walk to the final address. */
+   if (redir.final_url != NULL && status >= 200 && status < 300 &&
+       *url_inout != NULL && !STREQUAL(redir.final_url, *url_inout)) {
+      Http4_debug("retarget %s -> %s", (char *)*url_inout,
+         (char *)redir.final_url);
+      Updatetaskattrs(AOURL_Retarget, redir.final_url, TAG_END);
+   }
+   if (redir.final_url != NULL) {
+      FREE(redir.final_url);
+      redir.final_url = NULL;
+   }
 
    Http4_debug("Perform rv=%ld status=%ld err=%ld liberr=%ld (%s)",
       (long)rv, status, err, HttpError(),
       HttpGetErrorString(err) ? (char *)HttpGetErrorString(err) : "");
 
    if (!rv && status == 0) {
-      if (err == ERROR_HTTP_SSL_VERIFY) {
-         Updatetaskattrs(AOURL_Error, TRUE, TAG_END);
+      /*
+       * Surface TLS failures with Tcperror — plain AOURL_Error leaves a
+       * blank document (looked like a hang on html5test.com).
+       */
+      if (err == ERROR_HTTP_SSL_HANDSHAKE) {
+         Updatetaskattrs(AOURL_Status,
+            (UBYTE *)"SSL handshake failed", TAG_END);
+         Tcperror(fd, TCPERR_NOCONNECT, (UBYTE *)host);
+      } else if (err == ERROR_HTTP_SSL_VERIFY) {
+         Updatetaskattrs(AOURL_Status,
+            (UBYTE *)"SSL certificate verify failed", TAG_END);
+         Tcperror(fd, TCPERR_NOCONNECT, (UBYTE *)host);
       } else if (err == ERROR_HTTP_DNS_FAILED) {
          Tcperror(fd, TCPERR_NOHOST, (UBYTE *)host);
       } else if (err == ERROR_HTTP_CONNECT_TIMEOUT) {
@@ -1234,8 +1416,10 @@ Http4_fetch_once(struct Fetchdriver *fd, struct HttpSession *session,
       return FALSE;
    }
 
+   Http4_debug("fetch_once: process_headers status=%ld...", status);
    Http4_emit_cipher(txn, ssl);
    Http4_process_headers(fd, txn, &ctx);
+   Http4_debug("fetch_once: headers done status=%ld", status);
 
    if (status == 401 && *auth_inout != NULL) {
       if (!(*auth_inout)->cookie) {
@@ -1260,23 +1444,47 @@ Http4_fetch_once(struct Fetchdriver *fd, struct HttpSession *session,
       Http4_status_hint(304, NULL);
       Updatetaskattrs(AOURL_Notmodified, TRUE, TAG_END);
    } else if (status >= 300 && status < 400) {
-      /*
-       * HTSA_FOLLOW_REDIRECTS normally absorbs 3xx inside Perform().  If we
-       * still see a redirect, hand off to fetch.c (Moveurl / second driver).
-       */
+      /* Hand 3xx to fetch.c (Moveurl) — see HTSA_FOLLOW_REDIRECTS note. */
+      STRPTR abs;
+      UBYTE *joined;
+      UBYTE *moved;
+
+      abs = NULL;
+      joined = NULL;
+      moved = NULL;
       loc = HttpTransactionGetRedirectLocation(txn);
       if (loc == NULL) {
          loc = HttpTransactionRespHeader(txn, (STRPTR)"Location");
       }
       Http4_status_hint(status, (UBYTE *)loc);
       if (loc != NULL && loc[0] != '\0') {
-         if (status == 301) {
-            Updatetaskattrs(AOURL_Movedto, loc, TAG_END);
-         } else if (status == 303) {
-            Updatetaskattrs(AOURL_Seeother, loc, TAG_END);
-         } else {
-            Updatetaskattrs(AOURL_Tempmovedto, loc, TAG_END);
+         /* Dupstr before DisposeHttpTransaction — Location lives in txn. */
+         joined = (UBYTE *)loc;
+         if (*url_inout != NULL) {
+            abs = HttpJoinUri((STRPTR)*url_inout, loc);
+            if (abs != NULL) {
+               joined = (UBYTE *)abs;
+            }
          }
+         moved = Dupstr(joined, -1);
+         if (abs != NULL) {
+            Http4_free_pool_mem(abs);
+            abs = NULL;
+         }
+         if (moved == NULL) {
+            Updatetaskattrs(AOURL_Error, TRUE, TAG_END);
+            DisposeHttpTransaction(txn);
+            return FALSE;
+         }
+         Http4_debug("3xx %ld Movedto %s", status, (char *)moved);
+         if (status == 301) {
+            Updatetaskattrs(AOURL_Movedto, moved, TAG_END);
+         } else if (status == 303) {
+            Updatetaskattrs(AOURL_Seeother, moved, TAG_END);
+         } else {
+            Updatetaskattrs(AOURL_Tempmovedto, moved, TAG_END);
+         }
+         FREE(moved);
          DisposeHttpTransaction(txn);
          return TRUE;
       }
@@ -1345,6 +1553,7 @@ Httptask(struct Fetchdriver *fd)
    }
 
    /* Per-task TCP stack (same as classic http.c Openlibraries). */
+   Http4_debug("Httptask: Opentcp...");
    if (Opentcp(&task_sock, fd, TRUE) == NULL) {
       Http4_debug("Httptask: Opentcp failed");
       Tcperror(fd, TCPERR_NOLIB);
@@ -1354,6 +1563,7 @@ Httptask(struct Fetchdriver *fd)
          TAG_END);
       return;
    }
+   Http4_debug("Httptask: Opentcp ok sock=%p", task_sock);
    SocketBase = task_sock;
    sock_tags[0].ti_Tag = HTBT_TASK_SOCKETBASE;
    sock_tags[0].ti_Data = (ULONG)task_sock;
@@ -1369,6 +1579,7 @@ Httptask(struct Fetchdriver *fd)
          TAG_END);
       return;
    }
+   Http4_debug("Httptask: socketbase tagged");
    SetHttpError(0);
 
    url = Dupstr(fd->name, -1);

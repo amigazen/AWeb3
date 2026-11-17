@@ -451,6 +451,15 @@ static void Scrollframe(struct Frame *fr,long newleft,long newtop,BOOL setscroll
    /* dispw,disph = actual visible width and height. If scrolled amount is
     * equal or larger, then do a redisplay, else scroll what can be preserved */
    long dispw,disph;
+   ULONG t0s,t0m;
+   long dleft;
+   long dtop;
+
+   /* Stamp sec+mic — Amiga epoch * 1000 overflows ULONG. */
+   t0s=0;
+   t0m=0;
+   if(httpdebug)
+      CurrentTime(&t0s,&t0m);
    if(fr->frame)
    {  Framecoords(fr->frame,&mycoo);
    }
@@ -520,6 +529,28 @@ doccoo.minx,doccoo.miny,doccoo.maxx,doccoo.maxy,disph,newtop,oldtop);
    }
    if(redisplay)
    {  Rendercontents(fr,&doccoo,fr->left,fr->top,fr->left+fr->w,fr->top+fr->h,AMRF_CLEAR);
+   }
+   if(httpdebug)
+   {  ULONG s1,m1,ds,dm,elapsed;
+      CurrentTime(&s1,&m1);
+      if(s1<t0s || (s1==t0s && m1<t0m))
+         elapsed=0;
+      else
+      {  ds=s1-t0s;
+         if(m1>=t0m)
+            dm=(m1-t0m)/1000UL;
+         else
+         {  ds--;
+            dm=(1000000UL-t0m+m1)/1000UL;
+         }
+         elapsed=ds*1000UL+dm;
+      }
+      dleft=newleft-oldleft;
+      dtop=newtop-oldtop;
+      AwebLog("paint",
+         "Scrollframe dleft=%ld dtop=%ld left=%ld top=%ld view=%ldx%ld doc=%ldx%ld mode=%s total=%lums",
+         dleft,dtop,newleft,newtop,dispw,disph,fr->docw,fr->doch,
+         redisplay?"full":"blit+strip",(unsigned long)elapsed);
    }
    if(setscroller)
    {  if(fr->frame)
@@ -884,7 +915,8 @@ static void Newdisplay(struct Frame *fr)
       AOBJ_Winhis,fr->whis,
       TAG_END);
    fr->flags|=FRMF_CHANGEDCHILD|FRMF_NEWCHILD|FRMF_RETRYSCROLL;
-   if(fr->win)
+   /* Child Newdisplay must not overwrite the window's history pointer. */
+   if(fr->win && (fr->flags&FRMF_TOPFRAME) && fr->whis)
    {  Asetattrs(fr->win,AOBJ_Winhis,fr->whis,TAG_END);
    }
    if(fr->search)
@@ -984,11 +1016,22 @@ static void Setnewwinhis(struct Frame *fr,void *whis,BOOL noreferer)
       fr->pullurl=NULL;
       /* Terminate any outstanding connections from the previous document */
       if(oldurl && oldurl!=url)
-      {  UBYTE *oldurlstr;
+      {  UBYTE *realstr;
+         UBYTE *dispstr;
+         ULONG wkey;
          Auspecial(oldurl,AUMST_CANCELFETCH);
-         /* Cancel all fetches that have the old URL as their referer (images, CSS, etc.) */
-         oldurlstr=(UBYTE *)Agetattr(oldurl,AOURL_Url);
-         if(oldurlstr) Cancelfetchesbyreferer(oldurlstr);
+         /* AOFCH_Referer stores Url.url (AOURL_Realurl), not Urladdress. */
+         realstr=(UBYTE *)Agetattr(oldurl,AOURL_Realurl);
+         dispstr=(UBYTE *)Agetattr(oldurl,AOURL_Url);
+         if(realstr) Cancelfetchesbyreferer(realstr);
+         if(dispstr && (!realstr || !STRIEQUAL(dispstr,realstr)))
+            Cancelfetchesbyreferer(dispstr);
+         /* Top-frame navigation: drop the whole window session (queued and
+          * in-flight assets), then load the new document into a clean pool. */
+         if((fr->flags&FRMF_TOPFRAME) && fr->win)
+         {  wkey=(ULONG)Agetattr(fr->win,AOWIN_Key);
+            if(wkey) Cancelwindowfetches(wkey);
+         }
       }
       if(fr->inputcopy) Adisposeobject(fr->inputcopy);
       if((fr->flags&FRMF_TOPFRAME) && fr->win)
@@ -1115,11 +1158,19 @@ static void Reloadframe(struct Frame *fr,void *url)
     * first URL, the copy will never notice the new source */
    /* Terminate any outstanding connections from the previous document before reloading */
    if(url)
-   {  UBYTE *urlstr;
+   {  UBYTE *realstr;
+      UBYTE *dispstr;
+      ULONG wkey;
       Auspecial(url,AUMST_CANCELFETCH);
-      /* Cancel all fetches that have this URL as their referer (images, CSS, etc.) */
-      urlstr=(UBYTE *)Agetattr(url,AOURL_Url);
-      if(urlstr) Cancelfetchesbyreferer(urlstr);
+      realstr=(UBYTE *)Agetattr(url,AOURL_Realurl);
+      dispstr=(UBYTE *)Agetattr(url,AOURL_Url);
+      if(realstr) Cancelfetchesbyreferer(realstr);
+      if(dispstr && (!realstr || !STRIEQUAL(dispstr,realstr)))
+         Cancelfetchesbyreferer(dispstr);
+      if((fr->flags&FRMF_TOPFRAME) && fr->win)
+      {  wkey=(ULONG)Agetattr(fr->win,AOWIN_Key);
+         if(wkey) Cancelwindowfetches(wkey);
+      }
    }
    if(Agetattr(fr->win,AOWIN_Noproxy)) loadflags|=AUMLF_NOPROXY;
    Auload(url,loadflags,url,NULL,fr);
@@ -1458,7 +1509,13 @@ static long Setframe(struct Frame *fr,struct Amset *ams)
                   fr->popup=NULL;
                }
             }
-            if(!fr->win && tag->ti_Data)
+            /* Only the top frame owns the window history pointer.  Nested
+             * iframes get AOBJ_Window for pens (often before AOBJ_Winhis in
+             * the same Anewobject tag list) — pushing their still-NULL
+             * fr->whis wiped win->hiswhis and disabled Back (Spiegel /
+             * Space Jam iframe storms; later navigations Copyfrom NULL). */
+            if(!fr->win && tag->ti_Data
+            && (fr->flags&FRMF_TOPFRAME) && fr->whis)
             {  Asetattrs((void *)tag->ti_Data,
                   AOBJ_Winhis,fr->whis,
                   TAG_END);
@@ -1509,7 +1566,11 @@ static long Setframe(struct Frame *fr,struct Amset *ams)
             }
             break;
          case AOBJ_Winhis:
-            if((void *)tag->ti_Data!=fr->inputwhis)
+            /* Re-enter Setnewwinhis when a prior history nav left inputwhis on
+             * the target but never swapped the displayed copy (Followhis then
+             * no-ops on a second Back because hiswhis already moved). */
+            if((void *)tag->ti_Data!=fr->inputwhis
+            || ((void *)tag->ti_Data && (void *)tag->ti_Data!=fr->whis))
             {  fr->inputwhis=(void *)tag->ti_Data;
                /* Only start loading our doc if we are displayed, to avoid nesting limit */
                if(fr->frame || (fr->flags&FRMF_TOPFRAME)) newwhis=fr->inputwhis;

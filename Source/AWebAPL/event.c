@@ -31,6 +31,7 @@
 #include "cache.h"
 #include "fetch.h"
 #include "copydriver.h"
+#include "gocopy.h"
 #include "css.h"
 #include "docprivate.h"
 #include "linkprivate.h"
@@ -579,12 +580,18 @@ static void Followurlgadget(struct Awindow *win)
 }
 
 void Followhis(struct Awindow *win,void *whis)
-{  
+{  UBYTE *urlstr;
+   extern BOOL httpdebug;
 /*
    Removebatch(win);
 */
    if(whis)
-   {  win->hiswhis=whis;
+   {  if(httpdebug)
+      {  urlstr=(UBYTE *)Agetattr((void *)Agetattr(whis,AOWHS_Url),AOURL_Url);
+         AwebLog("nav", "Followhis whis=%p url=%s hiswhis_was=%p",
+            whis,urlstr?(char *)urlstr:"NULL",win->hiswhis);
+      }
+      win->hiswhis=whis;
       Asetattrs(win,AOWIN_Status,NULL,TAG_END);
       Asetattrs(whis,AOWHS_History,TRUE,TAG_END);
       Asetattrs(win->frame,AOBJ_Winhis,whis,TAG_END);
@@ -1024,13 +1031,26 @@ void Processwindow(void)
                if(IntuitionBase && IntuitionBase->lib_Version>=47)
                {  if(msg->Code == IMSGCODE_INTUIWHEELDATA)
                   {  struct IntuiWheelData *iwd = (struct IntuiWheelData *)msg->IAddress;
+                     long wdy;
+                     void *focus;
+                     void *cop;
                      key = 0;
+                     wdy = 0;
                      if(iwd->WheelY > 0)
                      {  key = 0x007b;  /* Wheel down */
+                        wdy = 32;
                      }
                      else if(iwd->WheelY < 0)
                      {  key = 0x007a;  /* Wheel up */
+                        wdy = -32;
                      }
+                     /* Nested overflow:auto under the pointer first. */
+                     focus = win->focus ? win->focus : win->frame;
+                     cop = NULL;
+                     if(focus)
+                        cop=((struct Frame *)focus)->copy;
+                     if(wdy && cop && Gocopywheel(cop,msg->MouseX,msg->MouseY,wdy))
+                        break;
                      if(key)
                      {  if(msg->Qualifier&(IEQUALIFIER_LSHIFT|IEQUALIFIER_RSHIFT))
                            key|=UKEY_SHIFT;

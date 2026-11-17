@@ -90,7 +90,7 @@ static void Opendebug(struct Jcontext *jc)
       {  width=screen->Width/2;
       }
       winobj=WindowObject,
-         WA_Title,"AWeb JavaScript debugger",
+         WA_Title,"AWebGo JavaScript debugger",
          WA_DepthGadget,TRUE,
          WA_DragBar,TRUE,
          WA_SizeGadget,TRUE,

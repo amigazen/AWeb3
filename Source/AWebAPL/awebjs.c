@@ -34,7 +34,8 @@
 
 char version[]="\0$VER:AWebJS " AWEBVERSION " " __AMIGADATE__;
 
-__near long __stack=16348;
+/* $STACK only — no __stack (SAS/C stack-swap bug). */
+const char *stack_cookie = "$STACK: 16348";
 
 struct Library *AWebJSBase;
 // Library base pointers are now provided by proto headers
