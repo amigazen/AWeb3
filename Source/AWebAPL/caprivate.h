@@ -41,6 +41,8 @@ struct Cache
    UBYTE *wbuf;
    long wbufused;
    ULONG checksum;               /* Running payload checksum for index validation */
+   /* Flushes owned by the cache writer task; main waits on abort/dispose. */
+   long iopending;
 #endif
 };
 
@@ -49,6 +51,8 @@ struct Cache
 #define CACF_PUBLISHED     0x0002   /* Final name exists and is indexed as valid */
 #define CACF_WRITING       0x0004   /* Staging file open for write */
 #define CACF_PENDINGDEL    0x0008   /* Queued for batched delete after index update */
+#define CACF_PUBLISHQ      0x0010   /* Close+rename queued or running on writer */
+#define CACF_ABORTED       0x0020   /* Discard staging; writer must not publish */
 #endif
 
 struct Cabrwindow

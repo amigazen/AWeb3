@@ -11,10 +11,13 @@
  *  - Coalesced >=32 KiB sequential writes; no SetComment; no AWCU append
  *  - Batched volume Flush on idle / every K publishes / exit
  *  - Hash-sharded immutable names; index-first eviction
+ *  - Long-lived AWebCacheW task owns WriteAsync/Close/Rename; main only
+ *    fills the coalesce buffer and enqueues flush/publish jobs
  *
  **********************************************************************/
 
 #include "timer.h"
+#include "task.h"
 
 /*------------------------------------------------------------------------*/
 
@@ -22,6 +25,11 @@
 #define CAC_WRITECHUNK     32768  /* Application coalesce / OpenAsync size */
 #define CAC_CHKAFTER       102400 /* Bytes before quota sweep */
 #define AWI4_VERSION       1
+/* Writer wakeup: main Signals this; Waittask also watches the task port. */
+#define CAC_WRITERSIG      SIGBREAKF_CTRL_E
+
+#define CWJOB_FLUSH        1   /* Write owned buffer to staging fh */
+#define CWJOB_PUBLISH      2   /* Sync remaining, close, Rename to final */
 
 #define CACFS_UNKNOWN      0
 #define CACFS_JOURNALED    1
@@ -91,8 +99,24 @@ static BOOL indexdirty=FALSE;
 static LIST(Cadel) delqueue;
 static struct SignalSemaphore cachewritesema;
 
+/* Long-lived cache writer: main enqueues coalesced flushes and EOF publish;
+ * the task sleeps on Waittask when the queue is empty. */
+struct Cwjob
+{  NODE(Cwjob);
+   USHORT type;
+   struct Cache *cac;
+   UBYTE *buf;
+   long len;
+};
+
+static LIST(Cwjob) cwqueue;
+static struct SignalSemaphore cwqsema;
+static void *cachewritertask=NULL;
+static struct Task *cachewriterproctask=NULL;
+
 #define AOCCTL_Dummy       AOBJ_DUMMYTAG(AOTP_CACHECTL)
 #define AOCCTL_Flushready  (AOCCTL_Dummy+1)
+#define AOCCTL_Published   (AOCCTL_Dummy+2)  /* (struct Cache *) writer finished publish */
 
 static struct TagItem cacheflushmap[]=
 {  AOTIM_Ready,AOCCTL_Flushready,
@@ -104,7 +128,17 @@ static void Publishcacheindex(BOOL dovolumeflush);
 static void Docachevolumeflush(void);
 static void Schedulecacheflush(void);
 static void Rundelqueue(void);
+static void Flushexcess(void);
 static void Abortstaging(struct Cache *cac);
+static void Cleancachewrite(struct Cache *cac);
+static BOOL Syncflushwbuf(struct Cache *cac);
+static BOOL Publishstaging(struct Cache *cac);
+static void Wakecachewriter(void);
+static BOOL Queuecwjob(USHORT type,struct Cache *cac,UBYTE *buf,long len);
+static void Purgecwjobs(struct Cache *cac);
+static void Cachewritertask(void *userdata);
+static void Startcachewriter(void);
+static void Stopcachewriter(void);
 
 /*------------------------------------------------------------------------*/
 
@@ -442,10 +476,20 @@ static void Schedulecacheflush(void)
 
 static long Updatecachectl(void *ctl,struct Amset *ams)
 {  struct TagItem *tag,*tstate=ams->tags;
+   struct Cache *cac;
    (void)ctl;
    while(tag=NextTagItem(&tstate))
    {  if(tag->ti_Tag==AOCCTL_Flushready && tag->ti_Data)
       {  if(indexdirty || publishdirty>0) Publishcacheindex(TRUE);
+      }
+      else if(tag->ti_Tag==AOCCTL_Published && tag->ti_Data)
+      {  /* Writer finished Rename; register in browser + schedule index. */
+         cac=(struct Cache *)tag->ti_Data;
+         if(cac && (cac->flags&CACF_PUBLISHED) && !(cac->flags&CACF_ABORTED))
+         {  Addcabrobject(cac);
+            Schedulecacheflush();
+            Flushexcess();
+         }
       }
    }
    return 0;
@@ -487,7 +531,181 @@ static BOOL Cacheurlislocalfile(struct Cache *cac)
    return FALSE;
 }
 
-static void Abortstaging(struct Cache *cac)
+/*------------------------------------------------------------------------*/
+/* Cache writer task — disk I/O off the main Srcupdate path               */
+/*------------------------------------------------------------------------*/
+
+static void Wakecachewriter(void)
+{  if(cachewriterproctask)
+   {  Signal(cachewriterproctask,CAC_WRITERSIG);
+   }
+   else if(cachewritertask)
+   {  /* Writer still starting; async poke so it drains once running. */
+      Asetattrsasync(cachewritertask,AOTSK_Async,TRUE,TAG_END);
+   }
+}
+
+static BOOL Queuecwjob(USHORT type,struct Cache *cac,UBYTE *buf,long len)
+{  struct Cwjob *job;
+#ifndef LOCALONLY
+   if(!cachewritertask || exitting) return FALSE;
+   if(!(job=ALLOCSTRUCT(Cwjob,1,MEMF_CLEAR|MEMF_PUBLIC))) return FALSE;
+   job->type=type;
+   job->cac=cac;
+   job->buf=buf;
+   job->len=len;
+   ObtainSemaphore(&cwqsema);
+   ADDTAIL(&cwqueue,job);
+   ReleaseSemaphore(&cwqsema);
+   Wakecachewriter();
+   return TRUE;
+#else
+   (void)type;(void)cac;(void)buf;(void)len;
+   return FALSE;
+#endif
+}
+
+/* Drop queued work for this object (abort/dispose). Adjusts iopending. */
+static void Purgecwjobs(struct Cache *cac)
+{  struct Cwjob *job,*next;
+#ifndef LOCALONLY
+   ObtainSemaphore(&cwqsema);
+   for(job=cwqueue.first;job->next;job=next)
+   {  next=job->next;
+      if(job->cac==cac)
+      {  REMOVE(job);
+         if(job->type==CWJOB_FLUSH)
+         {  if(job->buf) FREE(job->buf);
+            if(cac->iopending>0) cac->iopending--;
+         }
+         FREE(job);
+      }
+   }
+   ReleaseSemaphore(&cwqsema);
+#else
+   (void)cac;
+#endif
+}
+
+static void Docwjob(struct Cwjob *job)
+{  struct Cache *cac;
+#ifndef LOCALONLY
+   cac=job->cac;
+   if(!cac) return;
+   if(job->type==CWJOB_FLUSH)
+   {  if(!(cac->flags&CACF_ABORTED) && cac->fh && job->buf && job->len>0)
+      {  ObtainSemaphore(&cachewritesema);
+         WriteAsync(cac->fh,job->buf,job->len);
+         ReleaseSemaphore(&cachewritesema);
+      }
+      if(job->buf) FREE(job->buf);
+      job->buf=NULL;
+      ObtainSemaphore(&cwqsema);
+      if(cac->iopending>0) cac->iopending--;
+      ReleaseSemaphore(&cwqsema);
+   }
+   else if(job->type==CWJOB_PUBLISH)
+   {  if(cac->flags&CACF_ABORTED)
+      {  cac->flags&=~CACF_PUBLISHQ;
+         return;
+      }
+      if(Publishstaging(cac))
+      {  /* Browser/index must run on main (cabrowse async + flush timer). */
+         Updatetaskattrs(
+            AOCCTL_Published,(ULONG)cac,
+            AOTSK_Async,TRUE,
+            TAG_END);
+      }
+      else
+      {  cac->flags&=~CACF_PUBLISHQ;
+      }
+   }
+#else
+   (void)job;
+#endif
+}
+
+static void Cachewritertask(void *userdata)
+{  struct Taskmsg *msg;
+   struct Cwjob *job;
+   BOOL stop;
+#ifndef LOCALONLY
+   (void)userdata;
+   cachewriterproctask=FindTask(NULL);
+   stop=FALSE;
+   for(;;)
+   {  for(;;)
+      {  ObtainSemaphore(&cwqsema);
+         job=REMHEAD(&cwqueue);
+         ReleaseSemaphore(&cwqsema);
+         if(!job) break;
+         Docwjob(job);
+         FREE(job);
+         if(Checktaskbreak())
+         {  stop=TRUE;
+            break;
+         }
+      }
+      while(msg=Gettaskmsg())
+      {  if(msg->amsg && msg->amsg->method==AOM_SET)
+         {  struct Amset *ams=(struct Amset *)msg->amsg;
+            struct TagItem *tag,*tstate=ams->tags;
+            while(tag=NextTagItem(&tstate))
+            {  if(tag->ti_Tag==AOTSK_Stop && tag->ti_Data) stop=TRUE;
+            }
+         }
+         Replytaskmsg(msg);
+      }
+      if(stop) break;
+      if(Checktaskbreak()) break;
+      Waittask(CAC_WRITERSIG);
+   }
+   /* Drain anything enqueued while stopping. */
+   for(;;)
+   {  ObtainSemaphore(&cwqsema);
+      job=REMHEAD(&cwqueue);
+      ReleaseSemaphore(&cwqsema);
+      if(!job) break;
+      Docwjob(job);
+      FREE(job);
+   }
+   cachewriterproctask=NULL;
+#else
+   (void)userdata;
+#endif
+}
+
+static void Startcachewriter(void)
+{
+#ifndef LOCALONLY
+   if(cachewritertask) return;
+   if(!cachectl) return;
+   cachewritertask=Anewobject(AOTP_TASK,
+      AOTSK_Entry,Cachewritertask,
+      AOTSK_Name,"AWebCacheW",
+      AOTSK_Stacksize,8192,
+      AOBJ_Target,cachectl,
+      TAG_END);
+   if(cachewritertask)
+   {  Asetattrs(cachewritertask,AOTSK_Start,TRUE,TAG_END);
+   }
+#endif
+}
+
+static void Stopcachewriter(void)
+{
+#ifndef LOCALONLY
+   if(cachewritertask)
+   {  Asetattrs(cachewritertask,AOTSK_Stop,TRUE,TAG_END);
+      Adisposeobject(cachewritertask);
+      cachewritertask=NULL;
+   }
+   cachewriterproctask=NULL;
+#endif
+}
+
+/* Drop fh/staging/wbuf without waiting on the writer (safe from writer too). */
+static void Cleancachewrite(struct Cache *cac)
 {
 #ifndef LOCALONLY
    if(cac->fh)
@@ -506,7 +724,7 @@ static void Abortstaging(struct Cache *cac)
       cac->wbuf=NULL;
       cac->wbufused=0;
    }
-   cac->flags&=~(CACF_WRITING);
+   cac->flags&=~(CACF_WRITING|CACF_PUBLISHQ);
    /* Do not advertise a final path that was never published. */
    if(!(cac->flags&CACF_PUBLISHED) && cac->name)
    {  FREE(cac->name);
@@ -517,6 +735,26 @@ static void Abortstaging(struct Cache *cac)
    {  cadisksize-=cac->disksize;
       cac->disksize=0;
    }
+#else
+   (void)cac;
+#endif
+}
+
+static void Abortstaging(struct Cache *cac)
+{
+#ifndef LOCALONLY
+   long spins;
+   cac->flags|=CACF_ABORTED;
+   cac->flags&=~CACF_WRITING;
+   Purgecwjobs(cac);
+   /* Writer may be inside WriteAsync or Publishstaging; wait for both. */
+   spins=0;
+   while((cac->iopending>0 || (cac->flags&CACF_PUBLISHQ)) && spins<500)
+   {  Wakecachewriter();
+      Delay(1);
+      spins++;
+   }
+   Cleancachewrite(cac);
 #endif
 }
 
@@ -558,7 +796,8 @@ static BOOL Opencacstaging(struct Cache *cac)
 #endif
 }
 
-static BOOL Flushwbuf(struct Cache *cac)
+/* Always runs WriteAsync on the calling task (writer or sync fallback). */
+static BOOL Syncflushwbuf(struct Cache *cac)
 {  long n;
 #ifndef LOCALONLY
    if(!cac->fh || !cac->wbuf || cac->wbufused<=0) return TRUE;
@@ -574,9 +813,37 @@ static BOOL Flushwbuf(struct Cache *cac)
 #endif
 }
 
+/* Hand the full coalesce buffer to the writer; keep a fresh empty buffer
+ * on the Cache so Srcupdate can keep appending without waiting. */
+static BOOL Flushwbuf(struct Cache *cac)
+{  UBYTE *oldbuf;
+   long oldlen;
+   UBYTE *nbuf;
+#ifndef LOCALONLY
+   if(!cac->fh || !cac->wbuf || cac->wbufused<=0) return TRUE;
+   if(cac->flags&(CACF_ABORTED|CACF_PUBLISHQ)) return FALSE;
+   oldbuf=cac->wbuf;
+   oldlen=cac->wbufused;
+   nbuf=ALLOCTYPE(UBYTE,CAC_WRITECHUNK,MEMF_PUBLIC);
+   if(nbuf && Queuecwjob(CWJOB_FLUSH,cac,oldbuf,oldlen))
+   {  cac->wbuf=nbuf;
+      cac->wbufused=0;
+      cac->iopending++;
+      return TRUE;
+   }
+   if(nbuf) FREE(nbuf);
+   /* Writer unavailable or enqueue failed: write synchronously. */
+   return Syncflushwbuf(cac);
+#else
+   (void)cac;
+   return TRUE;
+#endif
+}
+
 static BOOL Writecachedata(struct Cache *cac,UBYTE *data,long length)
 {  long i,space,chunk;
 #ifndef LOCALONLY
+   if(cac->flags&(CACF_ABORTED|CACF_PUBLISHQ)) return FALSE;
    if(!cac->wbuf)
    {  cac->wbuf=ALLOCTYPE(UBYTE,CAC_WRITECHUNK,MEMF_PUBLIC);
       if(!cac->wbuf) return FALSE;
@@ -609,13 +876,20 @@ static BOOL Publishstaging(struct Cache *cac)
 {
 #ifndef LOCALONLY
    if(!cac->staging || !cac->name) return FALSE;
-   if(!Flushwbuf(cac)) { Abortstaging(cac); return FALSE; }
+   if(cac->flags&CACF_ABORTED)
+   {  Cleancachewrite(cac);
+      return FALSE;
+   }
+   if(!Syncflushwbuf(cac))
+   {  Cleancachewrite(cac);
+      return FALSE;
+   }
    ObtainSemaphore(&cachewritesema);
    if(cac->fh)
    {  if(CloseAsync(cac->fh)<0)
       {  cac->fh=NULL;
          ReleaseSemaphore(&cachewritesema);
-         Abortstaging(cac);
+         Cleancachewrite(cac);
          return FALSE;
       }
       cac->fh=NULL;
@@ -627,12 +901,12 @@ static BOOL Publishstaging(struct Cache *cac)
     * generation at the final name before publishing. */
    DeleteFile(cac->name);
    if(!Rename(cac->staging,cac->name))
-   {  Abortstaging(cac);
+   {  Cleancachewrite(cac);
       return FALSE;
    }
    FREE(cac->staging);
    cac->staging=NULL;
-   cac->flags&=~CACF_WRITING;
+   cac->flags&=~(CACF_WRITING|CACF_PUBLISHQ);
    cac->flags|=CACF_PUBLISHED;
    return TRUE;
 #else
@@ -641,9 +915,35 @@ static BOOL Publishstaging(struct Cache *cac)
 #endif
 }
 
+/* Queue close+rename on the writer; fall back to sync publish. */
+static BOOL Queuepublish(struct Cache *cac)
+{
+#ifndef LOCALONLY
+   if(cac->flags&CACF_ABORTED) return FALSE;
+   /* Hand any partial coalesce buffer to the writer first (FIFO). */
+   if(cac->wbufused>0)
+   {  if(!Flushwbuf(cac)) return FALSE;
+   }
+   if(Queuecwjob(CWJOB_PUBLISH,cac,NULL,0))
+   {  cac->flags|=CACF_PUBLISHQ;
+      cac->flags&=~CACF_WRITING;
+      return TRUE;
+   }
+   if(Publishstaging(cac))
+   {  Addcabrobject(cac);
+      Schedulecacheflush();
+      Flushexcess();
+      return TRUE;
+   }
+   return FALSE;
+#else
+   (void)cac;
+   return FALSE;
+#endif
+}
+
 /*------------------------------------------------------------------------*/
 
-static void Flushexcess(void);
 static void Flushtype(USHORT type,UBYTE *pattern);
 
 static void Deletecache(struct Cache *cac)
@@ -1150,8 +1450,10 @@ static long Srcupdatecache(struct Cache *cac,struct Amsrcupdate *ams)
    }
    if(data || eof)
    {  if(!(cac->flags&CACF_WRITING) && !(cac->flags&CACF_PUBLISHED)
+      && !(cac->flags&CACF_PUBLISHQ)
       && !Cacheurlislocalfile(cac))
-      {  Opencacstaging(cac);
+      {  cac->flags&=~CACF_ABORTED;
+         Opencacstaging(cac);
       }
    }
    if(data && length && (cac->flags&CACF_WRITING))
@@ -1161,12 +1463,9 @@ static long Srcupdatecache(struct Cache *cac,struct Amsrcupdate *ams)
       }
       if(sizeadded>CAC_CHKAFTER) Flushexcess();
    }
+   /* Close+rename runs on the writer task so Srcupdate returns promptly. */
    if(eof && (cac->flags&CACF_WRITING))
-   {  if(Publishstaging(cac))
-      {  Addcabrobject(cac);
-         Schedulecacheflush();
-         Flushexcess();
-      }
+   {  if(!Queuepublish(cac)) Abortstaging(cac);
    }
    return 0;
 }
@@ -1225,8 +1524,10 @@ static long Dispatch(struct Cache *cac,struct Amessage *amsg)
 BOOL Installcache(void)
 {  NEWLIST(&cache);
    NEWLIST(&delqueue);
+   NEWLIST(&cwqueue);
    InitSemaphore(&cachesema);
    InitSemaphore(&cachewritesema);
+   InitSemaphore(&cwqsema);
    if(!Amethod(NULL,AOM_INSTALL,AOTP_CACHE,Dispatch)) return FALSE;
    if(!Amethod(NULL,AOM_INSTALL,AOTP_CACHECTL,Dispatchcachectl)) return FALSE;
    return TRUE;
@@ -1304,6 +1605,7 @@ BOOL Initcache(void)
          AOBJ_Map,cacheflushmap,
          TAG_END);
    }
+   Startcachewriter();
 #endif
    return TRUE;
 }
@@ -1314,6 +1616,8 @@ void Exitcache(void)
    {  Adisposeobject(cacheflushtimer);
       cacheflushtimer=NULL;
    }
+   /* Drain flushes/publishes before rewriting the index. */
+   Stopcachewriter();
    if(cache.first->next || indexdirty || !ISEMPTY(&delqueue))
    {  Publishcacheindex(TRUE);
    }
