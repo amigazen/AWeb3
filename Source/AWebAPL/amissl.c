@@ -1144,6 +1144,13 @@ static SSL_CTX *GetSharedSSLCTX(void) {
   /* Disable certificate verification (user will be prompted if needed) */
   SSL_CTX_set_verify(ctx, SSL_VERIFY_NONE, NULL);
   check_ssl_error("SSL_CTX_set_verify", AmiSSLBase);
+
+  /* Client session cache: new sockets to the same host reuse tickets/IDs
+   * instead of a full handshake when keep-alive cannot cover the fan-out. */
+  SSL_CTX_set_session_cache_mode(ctx, SSL_SESS_CACHE_CLIENT);
+  check_ssl_error("SSL_CTX_set_session_cache_mode", AmiSSLBase);
+  SSL_CTX_sess_set_cache_size(ctx, 64);
+  check_ssl_error("SSL_CTX_sess_set_cache_size", AmiSSLBase);
   
   /* Set cipher preferences - prioritize CHACHA20 over AES for better performance on older CPUs */
   /* TLS 1.2 and below: prioritize CHACHA20 ciphers */

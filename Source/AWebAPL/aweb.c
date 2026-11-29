@@ -35,6 +35,8 @@
 #include "awebutf8.h"
 #include "gosource.h"
 #include "gocopy.h"
+#include "goctx2d.h"
+#include "gogamepad.h"
 #include <intuition/intuition.h>
 #include <intuition/intuitionbase.h>
 #include <intuition/gadgetclass.h>
@@ -1252,6 +1254,8 @@ static void Cleanup(void)
    AwebLog("exit","Cleanup: after Freetcp");
    Freeprefs();
    AwebLog("exit","Cleanup: after Freeprefs");
+   GoGamepadExit(); /* Gamepad / amigainput.library after JS realms gone */
+   GoCtx2DExit(); /* Canvas 2D / expression.library after JS realms gone */
    FreeTTEngine(); /* Cleanup ttengine.library support */
    FreeAwebUtf8();
 #ifdef AWEB4
@@ -1546,6 +1550,16 @@ static BOOL Initall(void)
     * Installgocopy() sets Godriversready() when both halves are usable. */
    (void)Installgosource();
    (void)Installgocopy();
+   /* Optional — getContext('2d') stays null without expression.library. */
+   if(GoCtx2DInit())
+      AwebLog("js","Canvas 2D: expression.library ready");
+   else
+      AwebLog("js","Canvas 2D: expression.library missing — getContext null");
+   /* Optional — Gamepad only when amigainput.library is present. */
+   if(GoGamepadInit())
+      AwebLog("js","Gamepad: amigainput.library ready");
+   else
+      AwebLog("js","Gamepad: amigainput.library missing — getGamepads absent");
    if(!Installdocext()) return FALSE;
    if(!Installbody()) return FALSE;
    if(!Installlink()) return FALSE;

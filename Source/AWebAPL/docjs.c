@@ -194,6 +194,7 @@ static BOOL Propertycookie(struct Varhookdata *vd)
       {  case VHC_SET:
             if(cookie=Dupstr(Jtostring(vd->jc,vd->value),-1))
             {  Storecookie(url,cookie,Today());
+               Persistcookies();
                FREE(cookie);
             }
             result=TRUE;

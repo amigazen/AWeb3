@@ -347,6 +347,30 @@ static long Setimgcopy(struct Imgcopy *img,struct Amset *ams)
                AOCPY_Onimgload,TRUE,
                TAG_END);
             break;
+         case AOIMP_Animframe:
+            /*
+             * Multi-frame picture: source BitMap was rewritten in place.
+             * Blit now (AWebGif Renderrows style).  Do not route through
+             * AOBJ_Changedchild — under AOTP_GOCOPY that only sets
+             * needlayout and the pixels stay invisible until something
+             * else (e.g. :hover) forces Doupdateframes.
+             */
+            if(img->bitmap && img->cframe && img->width>0 && img->height>0)
+            {  struct Amrender amr={0};
+
+               amr.method=AOM_RENDER;
+               amr.minx=0;
+               amr.miny=0;
+               amr.maxx=AMRMAX;
+               amr.maxy=AMRMAX;
+               /* Transparent frames need a bg erase before the mask blit. */
+               if(img->mask) amr.flags=AMRF_CLEAR;
+               Renderimgcopy(img,&amr);
+            }
+            if(img->copy)
+            {  Asetattrs(img->copy,AOCPY_Onimganim,TRUE,TAG_END);
+            }
+            break;
 
 /*
 #ifdef DEVELOPER

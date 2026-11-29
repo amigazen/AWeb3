@@ -55,6 +55,10 @@ struct Imgsource
 #define AOIMP_Srcupdate    (AOIMP_Dummy+101)
    /* (BOOL) Bitmap is available or disappeared */
 
+#define AOIMP_Animframe    (AOIMP_Dummy+102)
+   /* (BOOL) Bitmap pixels changed in place (animated GIF).  Copy driver
+    * must blit immediately — AOBJ_Changedchild alone is deferred under Go. */
+
 /*--- Imgsource private control tags (set on AOTP_IMGSOURCE objects) ---*/
 
 #ifndef AOIMS_Dummy

@@ -75,9 +75,10 @@ aweb:       ttengine.o bulletfont.o awebutf8.o
 aweb:       wasmrun.o wasmjs.o
 aweb:       /Go/util.o /Go/memory.o /Go/atom.o /Go/tags.o /Go/entities.o
 aweb:       /Go/dom.o /Go/traversal.o /Go/range.o
-aweb:       /Go/qjs_tramp.o /Go/qjs_trampasm.o /Go/qjs_wrap.o /Go/qjs_bind_node.o /Go/qjs_bind_range.o /Go/qjs_bind_traversal.o /Go/qjs_realm.o
+aweb:       /Go/qjs_tramp.o /Go/qjs_trampasm.o /Go/qjs_wrap.o /Go/qjs_bind_node.o /Go/qjs_bom.o /Go/qjs_bom_jsdata.o /Go/qjs_bind_range.o /Go/qjs_bind_traversal.o /Go/qjs_realm.o
 aweb:       /Go/enghtml.o /Go/engcss.o /Go/csscache.o /Go/style.o /Go/box.o
-aweb:       /Go/layout.o /Go/paint.o /Go/emoji.o /Go/raster.o /Go/font.o /Go/goapi.o /Go/go_acid3_res.o
+aweb:       /Go/layout.o /Go/paint.o /Go/emoji.o /Go/raster.o /Go/font.o /Go/goapi.o /Go/go_ctx2d.o /Go/go_gamepad.o /Go/go_acid3_res.o
+aweb:       goctx2d.o gogamepad.o
 aweb:       aweb.lnk
     @echo "        Linking AWeb..."
     slink with aweb.lnk
@@ -145,9 +146,17 @@ GO_QJS_SC=$(DEBUG) WITH /Go/scoptions.qjs IDIR=/Go IDIR=/Go/qjsamiga
     @echo "        Compiling Go/qjs_wrap.c..."
     @sc $(GO_QJS_SC) /Go/qjs_wrap.c to /Go/qjs_wrap.o
 
-/Go/qjs_bind_node.o: /Go/qjs_bind_node.c /Go/qjs_wrap.h /Go/dom.h /Go/tags.h /Go/atom.h /Go/enghtml.h /Go/engcss.h /Go/style.h /Go/util.h /Go/scoptions.qjs
+/Go/qjs_bind_node.o: /Go/qjs_bind_node.c /Go/qjs_wrap.h /Go/qjs_bom.h /Go/dom.h /Go/tags.h /Go/atom.h /Go/enghtml.h /Go/engcss.h /Go/style.h /Go/util.h /Go/go_ctx2d.h /Go/go_gamepad.h /Go/scoptions.qjs
     @echo "        Compiling Go/qjs_bind_node.c..."
     @sc $(GO_QJS_SC) /Go/qjs_bind_node.c to /Go/qjs_bind_node.o
+
+/Go/qjs_bom.o: /Go/qjs_bom.c /Go/qjs_bom.h /Go/qjs_wrap.h /Go/scoptions.qjs
+    @echo "        Compiling Go/qjs_bom.c..."
+    @sc $(GO_QJS_SC) /Go/qjs_bom.c to /Go/qjs_bom.o
+
+/Go/qjs_bom_jsdata.o: /Go/qjs_bom_jsdata.c /Go/qjs_bom.h /Go/scoptions.qjs
+    @echo "        Compiling Go/qjs_bom_jsdata.c..."
+    @sc $(GO_QJS_SC) /Go/qjs_bom_jsdata.c to /Go/qjs_bom_jsdata.o
 
 /Go/qjs_bind_range.o: /Go/qjs_bind_range.c /Go/qjs_wrap.h /Go/range.h /Go/scoptions.qjs
     @echo "        Compiling Go/qjs_bind_range.c..."
@@ -206,6 +215,14 @@ GO_QJS_SC=$(DEBUG) WITH /Go/scoptions.qjs IDIR=/Go IDIR=/Go/qjsamiga
     @echo "        Compiling Go/goapi.c..."
     @sc $(GO_SC) /Go/goapi.c to /Go/goapi.o
 
+/Go/go_ctx2d.o: /Go/go_ctx2d.c /Go/go_ctx2d.h /Go/scoptions
+    @echo "        Compiling Go/go_ctx2d.c..."
+    @sc $(GO_SC) /Go/go_ctx2d.c to /Go/go_ctx2d.o
+
+/Go/go_gamepad.o: /Go/go_gamepad.c /Go/go_gamepad.h /Go/scoptions
+    @echo "        Compiling Go/go_gamepad.c..."
+    @sc $(GO_SC) /Go/go_gamepad.c to /Go/go_gamepad.o
+
 /Go/go_acid3_res.o: /Go/go_acid3_res.c /Go/goapi.h /Go/util.h /Go/qjs_api.h /Go/scoptions
     @echo "        Compiling Go/go_acid3_res.c..."
     @sc $(GO_SC) /Go/go_acid3_res.c to /Go/go_acid3_res.o
@@ -214,9 +231,19 @@ gosource.o: gosource.c gosource.h aweb.h source.h sourcedriver.h url.h file.h ap
     @echo "        Compiling gosource.c..."
     @sc $(DEBUG) $(AWEB4FLAGS) gosource.c to gosource.o
 
-gocopy.o: gocopy.c gocopy.h gosource.h aweb.h copydriver.h frame.h window.h ttengine.h awebprefs.h anubis.h copyprivate.h qjsdebug.h /Go/goapi.h
+gocopy.o: gocopy.c gocopy.h gosource.h aweb.h copydriver.h frame.h window.h ttengine.h awebprefs.h anubis.h copyprivate.h qjsdebug.h /Go/goapi.h /Go/go_ctx2d.h
     @echo "        Compiling gocopy.c..."
     @sc $(DEBUG) $(AWEB4FLAGS) gocopy.c to gocopy.o
+
+# Canvas 2D host (expression.library).  Same tree depth as Nami goengine →
+# ///expression reaches github/expression from AWebAPL.
+goctx2d.o: goctx2d.c goctx2d.h /Go/go_ctx2d.h
+    @echo "        Compiling goctx2d.c..."
+    @sc $(DEBUG) $(AWEB4FLAGS) IDIR=///expression/include IDIR=///expression/SDK/Include_H goctx2d.c to goctx2d.o
+
+gogamepad.o: gogamepad.c gogamepad.h /Go/go_gamepad.h
+    @echo "        Compiling gogamepad.c..."
+    @sc $(DEBUG) $(AWEB4FLAGS) IDIR=///AInput/SDK/Include_H IDIR=///AInput/Source/include gogamepad.c to gogamepad.o
 
 qjsdebug.o: qjsdebug.c qjsdebug.h aweb.h application.h window.h keyfile.h /Go/goapi.h /Go/qjs_debug.h
     @echo "        Compiling qjsdebug.c..."
@@ -228,7 +255,7 @@ author.o:   author.c aweb.h url.h fetch.h application.h task.h fetchdriver.h aut
     @echo "        Compiling $*.c..."
     @sc $(AWEB4FLAGS) idir=netinclude: $*.c to $*.o
 
-aweb.o:     aweb.c aweb.h url.h application.h window.h profile.h source.h frame.h startup.h task.h
+aweb.o:     aweb.c aweb.h url.h application.h window.h profile.h source.h frame.h startup.h task.h goctx2d.h gogamepad.h
     @echo "        Compiling $*.c..."
     @sc $(DEBUG) $(AWEB4FLAGS) $*.c to $*.o
 

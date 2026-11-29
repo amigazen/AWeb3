@@ -363,26 +363,37 @@ static long Setscroller(struct Scroller *scr,struct Amset *ams)
             break;
       }
    }
-   if(scr->horizontal)
-   {  scr->aoh=HORIZHEIGHT+2*bevelh;
-      scr->contsize=scr->aow-2*HORIZWIDTH-6*bevelw-4;
-   }
-   else
-   {  scr->aow=VERTWIDTH+2*bevelw;
-      scr->contsize=scr->aoh-2*VERTHEIGHT-6*bevelh-4;
-   }
-   if(scr->visible>=scr->total)
-   {  scr->top=0;
-      scr->pos=0;
-      scr->body=scr->contsize;
-   }
-   else
-   {  scr->body=MAX(scr->contsize*scr->visible/scr->total,4);
-      if(scr->top>scr->total-scr->visible) scr->top=scr->total-scr->visible;
-      scr->pos=scr->top*MAXPOS(scr)/MAXTOP(scr);
-   }
-   if(update)
-   {  Renderscroller(scr,NULL,NULL,TRUE,ACTIVE_UPDATE);
+   {  long old_pos,old_body,old_contsize;
+
+      /* pos/body survive the tag pass; skip bevel redraw when unchanged. */
+      old_pos=scr->pos;
+      old_body=scr->body;
+      old_contsize=scr->contsize;
+
+      if(scr->horizontal)
+      {  scr->aoh=HORIZHEIGHT+2*bevelh;
+         scr->contsize=scr->aow-2*HORIZWIDTH-6*bevelw-4;
+      }
+      else
+      {  scr->aow=VERTWIDTH+2*bevelw;
+         scr->contsize=scr->aoh-2*VERTHEIGHT-6*bevelh-4;
+      }
+      if(scr->visible>=scr->total)
+      {  scr->top=0;
+         scr->pos=0;
+         scr->body=scr->contsize;
+      }
+      else
+      {  scr->body=MAX(scr->contsize*scr->visible/scr->total,4);
+         if(scr->top>scr->total-scr->visible) scr->top=scr->total-scr->visible;
+         scr->pos=scr->top*MAXPOS(scr)/MAXTOP(scr);
+      }
+      if(update)
+      {  if(scr->pos!=old_pos || scr->body!=old_body
+         || scr->contsize!=old_contsize)
+         {  Renderscroller(scr,NULL,NULL,TRUE,ACTIVE_UPDATE);
+         }
+      }
    }
    return 0;
 }

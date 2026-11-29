@@ -500,6 +500,9 @@ static void Writestring(void *fh,UBYTE *string)
 {  WriteAsync(fh,string,strlen(string));
 }
 
+/* Set when a persistent cookie changes; flushed once per response/shutdown. */
+static BOOL cookies_dirty=FALSE;
+
 /* Save cookies with expiry date */
 static void Savecookies(void)
 {  struct Usenode *u;
@@ -690,7 +693,9 @@ static void Parsecookie(UBYTE *cookiespec,UBYTE *orgdomain,UBYTE *orgpath,ULONG 
                         name,domain,path);
                   }
                   if(orgdomain && ck->expires)
-                  {  Savecookies();
+                  {  /* Coalesce: one disk rewrite after the response, not
+                      * after every Set-Cookie line on the same page. */
+                     cookies_dirty=TRUE;
                   }
                }
             }
@@ -752,13 +757,24 @@ BOOL Initcookie(void)
    return TRUE;
 }
 
+/* Write AWCK if any persistent cookies changed since the last flush. */
+void Persistcookies(void)
+{
+#ifndef LOCALONLY
+   if(cookies_dirty)
+   {  Savecookies();
+      cookies_dirty=FALSE;
+   }
+#endif
+}
+
 void Freecookie(void)
 {  
 #ifndef LOCALONLY
    void *p;
+   Persistcookies();
    if(cookies.first)
-   {  Savecookies();
-      while(p=REMHEAD(&cookies)) Deletecookie(p);
+   {  while(p=REMHEAD(&cookies)) Deletecookie(p);
    }
 #endif
 }

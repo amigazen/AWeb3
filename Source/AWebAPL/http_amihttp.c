@@ -64,6 +64,12 @@
 /* Match HTBT_DEFAULT_TIMEOUT (15) and legacy http.c SO_RCVTIMEO per operation. */
 #define HTTP4_CONNECT_TIMEOUT  15UL
 #define HTTP4_READ_TIMEOUT     15UL
+/*
+ * amihttp often returns ~8KB per ReadBody.  Sync-WaitPort'ing every chunk to
+ * the main task capped YouTube kevlar (~4.5MB) at ~40KB/s.  Batch into one
+ * AOURL_Data push so a multi-MB body finishes in seconds, not minutes.
+ */
+#define HTTP4_BODY_BATCH       65536L
 
 /*
  * Library bases and socket swap state for #pragma libcall (proto/amihttp.h,
@@ -1086,50 +1092,109 @@ Http4_fill_content_type(struct Fetchdriver *fd, struct Http4TxnCtx *ctx)
    ctx->content_type[sizeof(ctx->content_type) - 1] = '\0';
 }
 
+/* Sync push — Source copies before ReplyMsg; fd/batch buffer may be reused. */
+static void
+Http4_emit_body(struct Fetchdriver *fd, struct Http4TxnCtx *ctx,
+   UBYTE *data, long len)
+{
+   if (fd == NULL || data == NULL || len <= 0) {
+      return;
+   }
+   if (ctx != NULL && ctx->content_type[0]) {
+      Updatetaskattrs(
+         AOURL_Data, data,
+         AOURL_Datalength, len,
+         AOURL_Contenttype, ctx->content_type,
+         TAG_END);
+   } else {
+      Updatetaskattrs(
+         AOURL_Data, data,
+         AOURL_Datalength, len,
+         TAG_END);
+   }
+}
+
 static BOOL
 Http4_read_body(struct Fetchdriver *fd, struct HttpTransaction *txn,
    struct Http4TxnCtx *ctx)
 {
    long n;
    long total;
+   long space;
+   long batch_max;
+   long batch_used;
+   UBYTE *batch;
 
    Http4_fill_content_type(fd, ctx);
    total = 0;
+   batch_used = 0;
+   batch_max = HTTP4_BODY_BATCH;
+   if (fd->blocksize > batch_max) {
+      batch_max = fd->blocksize;
+   }
+   batch = ALLOCTYPE(UBYTE, batch_max, MEMF_PUBLIC);
+   /* OOM → fall back to per-ReadBody sync on fd->block (slow but works). */
+
    /* Async — same rationale as pre-Perform Netstatus (no WaitPort vs HTML). */
    Updatetaskattrs(AOTSK_Async, TRUE, AOURL_Netstatus, NWS_WAIT, TAG_END);
-   Http4_debug("read_body: enter url=%s",
-      fd->name ? (char *)fd->name : "?");
+   Http4_debug("read_body: enter url=%s batch=%ld",
+      fd->name ? (char *)fd->name : "?", batch ? batch_max : 0L);
    for (;;) {
       if (Checktaskbreak()) {
          Http4_debug("read_body: break total=%ld", total);
+         if (batch != NULL) {
+            FREE(batch);
+         }
          return FALSE;
       }
-      n = HttpTransactionReadBody(txn, fd->block, (ULONG)fd->blocksize);
+      if (batch != NULL) {
+         space = batch_max - batch_used;
+         if (space > fd->blocksize) {
+            space = fd->blocksize;
+         }
+         if (space < 1) {
+            Http4_emit_body(fd, ctx, batch, batch_used);
+            batch_used = 0;
+            space = batch_max;
+            if (space > fd->blocksize) {
+               space = fd->blocksize;
+            }
+         }
+         n = HttpTransactionReadBody(txn, batch + batch_used, (ULONG)space);
+      } else {
+         n = HttpTransactionReadBody(txn, fd->block, (ULONG)fd->blocksize);
+      }
       if (n < 0) {
          Http4_debug("read_body: err total=%ld", total);
          Updatetaskattrs(AOURL_Error, TRUE, TAG_END);
+         if (batch != NULL) {
+            FREE(batch);
+         }
          return FALSE;
       }
       if (n == 0) {
          break;
       }
       total += n;
-      /* Milestone every ~32KB so a lock during sync Data shows progress. */
-      if ((total & 0x7fffL) < n) {
+      /* Milestone every ~64KB so a lock during sync Data shows progress. */
+      if ((total & 0xffffL) < n) {
          Http4_debug("read_body: total=%ld chunk=%ld", total, n);
       }
-      if (ctx->content_type[0]) {
-         Updatetaskattrs(
-            AOURL_Data, fd->block,
-            AOURL_Datalength, n,
-            AOURL_Contenttype, ctx->content_type,
-            TAG_END);
+      if (batch != NULL) {
+         batch_used += n;
+         if (batch_used >= batch_max) {
+            Http4_emit_body(fd, ctx, batch, batch_used);
+            batch_used = 0;
+         }
       } else {
-         Updatetaskattrs(
-            AOURL_Data, fd->block,
-            AOURL_Datalength, n,
-            TAG_END);
+         Http4_emit_body(fd, ctx, fd->block, n);
       }
+   }
+   if (batch != NULL && batch_used > 0) {
+      Http4_emit_body(fd, ctx, batch, batch_used);
+   }
+   if (batch != NULL) {
+      FREE(batch);
    }
    Http4_debug("read_body: done total=%ld", total);
    return TRUE;
@@ -1368,6 +1433,8 @@ Http4_fetch_once(struct Fetchdriver *fd, struct HttpSession *session,
    Http4_debug("block: ENTER HttpTransactionPerform host=%s task=%p",
       host ? (char *)host : "?", FindTask(NULL));
    rv = HttpTransactionPerform(txn);
+   /* Cookie hook may have accepted several Set-Cookie lines — one AWCK write. */
+   Persistcookies();
    Http4_debug("block: LEAVE HttpTransactionPerform host=%s rv=%ld",
       host ? (char *)host : "?", (long)rv);
    status = HttpTransactionGetStatusCode(txn);

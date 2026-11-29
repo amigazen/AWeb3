@@ -39,15 +39,18 @@
 #include <string.h>
 #include <exec/memory.h>
 #include <exec/ports.h>
+#include <exec/lists.h>
 #include <dos/dos.h>
 #include <graphics/gfx.h>
 #include <graphics/rastport.h>
 #include <proto/exec.h>
+#include <proto/alib.h>
 #include <proto/graphics.h>
 #include <proto/utility.h>
 #include <proto/intuition.h>
 
 #include <libraries/mediatypes.h>
+#include <libraries/mediatypesclass.h>
 #include <libraries/mtimage.h>
 #include <libraries/mtsource.h>
 #include <libraries/mtinterface.h>
@@ -67,6 +70,14 @@ struct Mtimgsource
    UBYTE mime[MT_MIME_LEN];       /* Content-Type used for NewMTObjectA */
    long out_w;                    /* MTJA_OutWidth hint (0 = native) */
    long out_h;                    /* MTJA_OutHeight hint (0 = native) */
+   BOOL animating;                /* registered with PulseMTAnimations */
+   ULONG anim_gen;                /* last seen mti_AnimGeneration */
+};
+
+/* Host-side autoplay list: Pulse advances MTImage; we remap BitMaps. */
+struct Mtimganimnode
+{  struct MinNode node;
+   struct Mtimgsource *mt;
 };
 
 static struct SignalSemaphore mtimgscreensema;
@@ -75,6 +86,11 @@ static BOOL mtimgtried;
 static BOOL mtimgok;
 static UBYTE mtmimes[MT_MIME_MAX][MT_MIME_LEN];
 static short nmtmimes;
+static struct MinList mtimganims;
+static BOOL mtimganiminited;
+static ULONG mtimgtickms;         /* synthetic ms clock from IntuiTicks */
+
+static UBYTE *Copymaskplane(struct MTImage *img,struct BitMap *bm,long *addmem);
 
 #define AOMTP_Dummy        AOBJ_DUMMYTAG(AOTP_MTIMGSOURCE)
 #define AOMTP_Bitmap       (AOMTP_Dummy+1)
@@ -269,10 +285,142 @@ static void Trybindlocalfile(struct Imgsource *ims,struct Amsrcupdate *ams)
    }
 }
 
+static void Mtimganimensure(void)
+{  if(mtimganiminited) return;
+   NewList((struct List *)&mtimganims);
+   mtimganiminited=TRUE;
+}
+
+static void Mtimgstopanim(struct Mtimgsource *mt)
+{  struct Mtimganimnode *n;
+   struct Mtimganimnode *next;
+
+   if(!mt || !mt->animating) return;
+   if(mtimganiminited)
+   {  for(n=(struct Mtimganimnode *)mtimganims.mlh_Head;
+         n->node.mln_Succ;
+         n=next)
+      {  next=(struct Mtimganimnode *)n->node.mln_Succ;
+         if(n->mt==mt)
+         {  Remove((struct Node *)n);
+            FREE(n);
+            break;
+         }
+      }
+   }
+   if(mt->mtobj && MediaTypesBase)
+   {  UnregisterMTAnimation(mt->mtobj);
+   }
+   mt->animating=FALSE;
+}
+
+static void Mtimgstartanim(struct Mtimgsource *mt)
+{  struct Mtimganimnode *n;
+   struct TagItem tags[2];
+
+   if(!mt || !mt->mtobj || !mt->mtimage || !MediaTypesBase) return;
+   if(mt->animating) return;
+   if(mt->mtimage->mti_FrameCount<2)
+   {  if(httpdebug)
+      {  AwebLog("img","Mtimg: anim skip %s frames=%lu (need>=2)",
+            mt->mime,(unsigned long)mt->mtimage->mti_FrameCount);
+      }
+      return;
+   }
+
+   tags[0].ti_Tag=MTA_PlayMode;
+   tags[0].ti_Data=MTPLAY_LOOP;
+   tags[1].ti_Tag=TAG_END;
+   tags[1].ti_Data=0;
+   SetMTAttrsA(mt->mtobj,NULL,NULL,tags);
+   RegisterMTAnimation(mt->mtobj);
+
+   Mtimganimensure();
+   n=ALLOCTYPE(struct Mtimganimnode,1,MEMF_PUBLIC|MEMF_CLEAR);
+   if(n)
+   {  n->mt=mt;
+      AddTail((struct List *)&mtimganims,(struct Node *)n);
+   }
+   mt->animating=TRUE;
+   mt->anim_gen=mt->mtimage->mti_AnimGeneration;
+   if(httpdebug)
+   {  AwebLog("img","Mtimg: anim start %s frames=%lu delay=%lu gen=%lu",
+         mt->mime,
+         (unsigned long)mt->mtimage->mti_FrameCount,
+         (unsigned long)mt->mtimage->mti_FrameDelay,
+         (unsigned long)mt->anim_gen);
+   }
+}
+
+/* Remap current MTImage master into the existing friend BitMap. */
+static void Mtimgremapframe(struct Mtimgsource *mt)
+{  struct Screen *scr;
+   struct RastPort rp;
+   struct TagItem drawtags[2];
+   long maskmem;
+   UBYTE *newmask;
+
+   if(!mt || !mt->mtimage || !mt->ims.bitmap) return;
+   ObtainSemaphore(&mtimgscreensema);
+   scr=mtimgscreen;
+   ReleaseSemaphore(&mtimgscreensema);
+   if(!scr || !Agetattr(Aweb(),AOAPP_Screenvalid)) return;
+
+   InitRastPort(&rp);
+   rp.BitMap=mt->ims.bitmap;
+   drawtags[0].ti_Tag=MTIA_Screen;
+   drawtags[0].ti_Data=(ULONG)scr;
+   drawtags[1].ti_Tag=TAG_END;
+   drawtags[1].ti_Data=0;
+   if(DrawMTImageA(&rp,mt->mtimage,NULL,NULL,drawtags)!=MTERROR_OK) return;
+
+   /* Refresh CHIP mask if the frame has alpha. */
+   if(mt->ims.flags&IMSF_OURMASK)
+   {  newmask=Copymaskplane(mt->mtimage,mt->ims.bitmap,&maskmem);
+      if(newmask)
+      {  if(mt->ims.mask) FREE(mt->ims.mask);
+         mt->ims.mask=newmask;
+      }
+   }
+   /* In-place BitMap update: force immediate blit (not deferred layout). */
+   Anotifyset(mt->ims.source,AOIMP_Animframe,TRUE,TAG_END);
+}
+
+/* IntuiTicks → PulseMTAnimations → remap any advanced multi-frame pictures. */
+void Mtimgpulseanimations(void)
+{  struct Mtimganimnode *n;
+   struct Mtimganimnode *next;
+   struct Mtimgsource *mt;
+   ULONG advanced;
+
+   if(!MediaTypesBase || !mtimganiminited) return;
+   if(!Awebactive()) return;
+
+   mtimgtickms+=100; /* ~one IntuiTick */
+   advanced=PulseMTAnimations(mtimgtickms);
+   if(advanced==0) return;
+
+   for(n=(struct Mtimganimnode *)mtimganims.mlh_Head;
+      n->node.mln_Succ;
+      n=next)
+   {  next=(struct Mtimganimnode *)n->node.mln_Succ;
+      mt=n->mt;
+      if(!mt || !mt->mtimage || !mt->animating) continue;
+      if(mt->mtimage->mti_PlayMode==MTPLAY_OFF)
+      {  Mtimgstopanim(mt);
+         continue;
+      }
+      if(mt->mtimage->mti_AnimGeneration==mt->anim_gen) continue;
+      mt->anim_gen=mt->mtimage->mti_AnimGeneration;
+      Mtimgremapframe(mt);
+   }
+}
+
 /* Drop decoded BitMap / MT object; keep ramdata for re-decode. */
 static void Disposedecoded(struct Mtimgsource *mt)
 {  struct Imgsource *ims=&mt->ims;
 
+   Mtimgstopanim(mt);
    if(mt->mtimage)
    {  ReleaseMTImage(mt->mtimage);
       mt->mtimage=NULL;
@@ -636,9 +784,12 @@ static BOOL Decodemt(struct Mtimgsource *mt,struct Screen *screen,
    }
    if(httpdebug)
    {  tremap=Mtimgelapsedms(ts,tm);
-      AwebLog("img","Mtimg: %s %lux%lu fmt=%lu mask=%s enc=%ld mt=%lu (chip=%lu fast=%lu) local=%ld decode=%lums remap=%lums",
+      AwebLog("img","Mtimg: %s %lux%lu fmt=%lu frames=%lu delay=%lu mask=%s enc=%ld mt=%lu (chip=%lu fast=%lu) local=%ld decode=%lums remap=%lums",
          mt->mime,(unsigned long)img->mti_Width,(unsigned long)img->mti_Height,
-         (unsigned long)img->mti_PixFmt,mask?"yes":"no",ims->ramsize,
+         (unsigned long)img->mti_PixFmt,
+         (unsigned long)img->mti_FrameCount,
+         (unsigned long)img->mti_FrameDelay,
+         mask?"yes":"no",ims->ramsize,
          (unsigned long)img->mti_Memory,
          (unsigned long)img->mti_MemoryChip,
          (unsigned long)img->mti_MemoryFast,
@@ -655,6 +806,7 @@ static BOOL Decodemt(struct Mtimgsource *mt,struct Screen *screen,
    *outh=(long)img->mti_Height;
    *outdepth=depth;
    *outmem=ims->ramsize+(long)img->mti_Memory+mem;
+   Mtimgstartanim(mt);
    return TRUE;
 }
 

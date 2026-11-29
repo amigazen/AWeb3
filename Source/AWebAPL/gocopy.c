@@ -48,6 +48,7 @@
 #include "copyprivate.h"
 
 #include "/Go/goapi.h"
+#include "/Go/go_ctx2d.h"
 #include "qjsdebug.h"
 
 /* JS timer UPDATE remap — distinguish from CSS hold timer's AOTIM_Ready. */
@@ -175,12 +176,18 @@ struct Gocssbody
 static struct Gocssbody g_cssbody[GO_CSSBODY_SLOTS];
 static int g_cssbody_clock;
 
-/* External <script src=> for QuickJS (html5test.com base.js / engine.js). */
+/* External <script src=> for QuickJS (html5test.com base.js / engine.js).
+ * body is copied when DOCEXT hits READY — YouTube's early polyfills EOFed
+ * while HTML was still streaming; the Docext buffer was gone by GoRunScripts
+ * unless we stash bytes on Changedchild (see Cachescriptbodies). */
 struct Goscript
 {  UBYTE *src;             /* Dupstr of src= attribute */
    void *url;              /* AOTP_URL */
+   UBYTE *body;            /* owned copy of READY script text */
+   ULONG bodylen;
    BOOL started;           /* Assurendocext kicked */
    BOOL failed;
+   BOOL refetch_tried;     /* one Assurendocext retry after Docext reclaim */
 };
 
 /* Cached AOTP_LINK keyed by href so Followlink / visited state work. */
@@ -237,8 +244,11 @@ struct Gocopy
    void *csstimer;            /* AOTP_TIMER fallback while css_hold */
    void *jstimer;             /* AOTP_TIMER for QuickJS setTimeout pump */
    BOOL js_load_fired;        /* body onload already evaluated */
-   BOOL js_scripts_ran;       /* GoRunScripts completed at HTML EOF */
+   BOOL js_scripts_ran;       /* at least one script evaluated */
+   BOOL js_scripts_started;   /* GoRunScripts created the realm (progressive) */
    BOOL js_script_hold;       /* waiting on Assurendocext for <script src=> */
+   ULONG js_hold_log_bytes;   /* last Docextbytecount logged while holding */
+   int js_cached_seen;        /* Goscript.body count at last GoRetry decision */
    /* FALSE until Paintgo has drawn once.  Author CSS parse (e.g. html5test
     * main.css ~39KB) must not run on the SRCUPDATE/Changedchild stack
     * before that, or the window stays blank until the user quits. */
@@ -396,7 +406,8 @@ static void Lcfamilytable(void)
 }
 
 static BOOL Lcbind(struct RastPort *rp,APTR font,struct Window *win,ULONG soft)
-{  /* ttengine allows one active RastPort; measure stays bound after layout and
+{  BOOL ok;
+   /* ttengine allows one active RastPort; measure stays bound after layout and
     * then TT_SetFont on the window RP fails — Drawtext fell back to Topaz 8. */
    if(rp!=&lc_measure_rp && lc_fonts_ready)
       TTEngineClearRastPort(&lc_measure_rp);
@@ -405,9 +416,13 @@ static BOOL Lcbind(struct RastPort *rp,APTR font,struct Window *win,ULONG soft)
     * Measure binds without TT_Window; draw paths pass the live window RP. */
    /* Offscreen measure bitmaps do not need TT_Window; passing the real window
     * kept that RP claimed after Gcinitfonts/Lcwidth. */
-   return TTEngineBindFont(rp,font,
+   ok=TTEngineBindFont(rp,font,
       (rp==&lc_measure_rp)?NULL:win,
       AWEB_TT_ENCODING_UTF8,soft);
+   /* Re-assert UTF-8 after measure DoneRastPort — flag must match page bytes. */
+   if(ok)
+      TTEngineSetRastPortTextEncoding(rp,AWEB_TT_ENCODING_UTF8);
+   return ok;
 }
 
 static struct Lcfont *Lcfontfor(LONG size,UWORD weight,UBYTE style,UBYTE family)
@@ -420,6 +435,9 @@ static struct Lcfont *Lcfontfor(LONG size,UWORD weight,UBYTE style,UBYTE family)
    STRPTR *families;
    APTR face;
 
+   /* Match TTEngineOpenFamily clamps so cache keys stay in the open range. */
+   if(size<8) size=8;
+   if(size>72) size=72;
    if(fam!=GO_FF_MONO && fam!=GO_FF_SERIF)
       fam=GO_FF_SANS;
 
@@ -614,15 +632,25 @@ static void Freescripts(struct Gocopy *lc)
    {  if(lc->scripts[i].src) FREE(lc->scripts[i].src);
       lc->scripts[i].src=NULL;
       lc->scripts[i].url=NULL;
+      if(lc->scripts[i].body) FREE(lc->scripts[i].body);
+      lc->scripts[i].body=NULL;
+      lc->scripts[i].bodylen=0;
       lc->scripts[i].started=FALSE;
       lc->scripts[i].failed=FALSE;
+      lc->scripts[i].refetch_tried=FALSE;
    }
    lc->nscripts=0;
    lc->js_script_hold=FALSE;
+   lc->js_scripts_started=FALSE;
+   lc->js_hold_log_bytes=0;
+   lc->js_cached_seen=0;
 }
 
 static BOOL Relayoutfast(struct Gocopy *lc,LONG width,LONG height,BOOL restyle);
 static BOOL Pollsubres(struct Gocopy *lc,LONG width,LONG height);
+static BOOL Tryrunheldscripts(struct Gocopy *lc,LONG width,LONG height);
+static int Go_net_script_fetch(void *userdata,const char *url,
+   char **out_bytes,ULONG *out_len);
 
 static void Stopcsstimer(struct Gocopy *lc)
 {  if(lc->csstimer)
@@ -640,9 +668,28 @@ static void Stopjstimer(struct Gocopy *lc)
    }
 }
 
-/* Arm or re-arm the QuickJS setTimeout pump while callbacks remain. */
+/* Arm or re-arm the QuickJS setTimeout pump while callbacks remain, or
+ * while a dynamically inserted <script src=> is still Assurendocext-pending
+ * (html5test WhichBrowser wait polls via setTimeout once detect.js is queued).
+ *
+ * Do NOT keep the 50ms timer alive for a document-order blocking miss while
+ * js_script_hold — that spun ~800 empty Jstimeout pumps during YouTube kevlar
+ * download.  Pollsubres wakes on Docext READY/EOF; slice pauses still arm. */
 static void Armjstimer(struct Gocopy *lc)
-{  if(!lc || !lc->ldoc || !GoJsHasTimers(lc->ldoc))
+{  BOOL need;
+
+   if(!lc || !lc->ldoc)
+   {  Stopjstimer(lc);
+      return;
+   }
+   need=FALSE;
+   if(GoJsHasTimers(lc->ldoc))
+      need=TRUE;
+   else if(GoJsScriptsSlicePaused(lc->ldoc))
+      need=TRUE;
+   else if(!lc->js_script_hold && GoJsHasPendingScripts(lc->ldoc))
+      need=TRUE;
+   if(!need)
    {  Stopjstimer(lc);
       return;
    }
@@ -767,6 +814,20 @@ static void Jstimeout(struct Gocopy *lc)
    /* Re-read Debug JavaScript so mid-page menu toggles take effect. */
    Qjsdebug_sync((struct Awindow *)lc->win);
    GoApplyJsDebug(lc->ldoc);
+   /* Dynamic <script src=> / slice-paused document-order walks.  During
+    * js_script_hold with no slice pause, skip GoRetry — Assurendocext
+    * READY wakes Pollsubres/Tryrunheldscripts; a timer re-walk while
+    * kevlar downloads freezes scroll. */
+   GoSetResourceFetch(Go_net_script_fetch,lc);
+   n=0;
+   if(!lc->js_script_hold || GoJsScriptsSlicePaused(lc->ldoc))
+      n=GoRetryPendingScripts(lc->ldoc);
+   if(n>0)
+      AwebLog("js","Jstimeout pending scripts ran=%ld",n);
+   /* Slice drain finished on the timer with nothing left pending — let
+    * Tryrunheldscripts clear js_script_hold and FireLoad. */
+   if(lc->js_script_hold && !GoJsHasPendingScripts(lc->ldoc))
+      (void)Tryrunheldscripts(lc,lc->layout_w,lc->layout_h);
    AwebLog("js","Jstimeout pump enter");
    n=GoPumpJsTimers(lc->ldoc,(ULONG)(GO_JS_TIMER_MICRO/1000L));
    dirty=GoJsTakeDomDirty(lc->ldoc);
@@ -949,7 +1010,10 @@ static void Freedoc(struct Gocopy *lc,BOOL free_subs)
       lc->anubis_tried=FALSE;
       lc->js_load_fired=FALSE;
       lc->js_scripts_ran=FALSE;
+      lc->js_scripts_started=FALSE;
       lc->js_script_hold=FALSE;
+      lc->js_hold_log_bytes=0;
+      lc->js_cached_seen=0;
    }
    else
    {  for(i=0;i<lc->nimgs;i++) lc->imgs[i].node_id=0;
@@ -1948,7 +2012,12 @@ static void Ensurecss(struct Gocopy *lc,const char *href)
       Stopcsstimer(lc);
 }
 
-/* Peek Assurendocext buffers for <script src=> (chained after Acid3 embeds). */
+static void Registerscript(struct Gocopy *lc,const char *src);
+static int Startpendingscripts(struct Gocopy *lc);
+static int Cachescriptbodies(struct Gocopy *lc);
+static int Countscriptbodies(struct Gocopy *lc);
+
+/* Serve cached Goscript.body, else Peek Assurendocext (Acid3 / detect.js). */
 static int Go_net_script_fetch(void *userdata,const char *url,
    char **out_bytes,ULONG *out_len)
 {  struct Gocopy *lc=(struct Gocopy *)userdata;
@@ -1958,32 +2027,86 @@ static int Go_net_script_fetch(void *userdata,const char *url,
    ULONG j;
    char *copy;
    int i;
+   int slot;
    UBYTE *abs;
+   long st;
 
    if(out_bytes) *out_bytes=NULL;
    if(out_len) *out_len=0;
    if(!url || !url[0]) return -1;
+   slot=-1;
    if(lc)
-   {  for(i=0;i<lc->nscripts;i++)
-      {  if(!lc->scripts[i].url) continue;
-         abs=(UBYTE *)Agetattr(lc->scripts[i].url,AOURL_Url);
-         if(abs && STRIEQUAL(abs,(UBYTE *)url))
-         {  u=lc->scripts[i].url;
+   {  Cachescriptbodies(lc);
+      for(i=0;i<lc->nscripts;i++)
+      {  if(!lc->scripts[i].url && !lc->scripts[i].src) continue;
+         abs=NULL;
+         if(lc->scripts[i].url)
+            abs=(UBYTE *)Agetattr(lc->scripts[i].url,AOURL_Url);
+         if((abs && STRIEQUAL(abs,(UBYTE *)url))
+            || (lc->scripts[i].src && lc->scripts[i].src[0]
+                && strstr(url,(char *)lc->scripts[i].src)!=NULL))
+         {  slot=i;
+            u=lc->scripts[i].url;
             break;
          }
-         /* Relative src= matched as suffix of the resolved absolute URL. */
-         if(lc->scripts[i].src && lc->scripts[i].src[0]
-            && strstr(url,(char *)lc->scripts[i].src)!=NULL)
-         {  u=lc->scripts[i].url;
-            break;
-         }
+      }
+      /* Prefer the owned cache — Docext may already be gone. */
+      if(slot>=0 && lc->scripts[slot].body && lc->scripts[slot].bodylen>0)
+      {  n=lc->scripts[slot].bodylen;
+         copy=(char *)GoAlloc(n+1,FALSE);
+         if(!copy) return -1;
+         for(j=0;j<n;j++) copy[j]=(char)lc->scripts[slot].body[j];
+         copy[n]='\0';
+         if(out_bytes) *out_bytes=copy;
+         if(out_len) *out_len=n;
+         return 0;
+      }
+      if(slot>=0 && lc->scripts[slot].failed)
+      {  copy=(char *)GoAlloc(1,FALSE);
+         if(!copy) return -1;
+         copy[0]='\0';
+         if(out_bytes) *out_bytes=copy;
+         if(out_len) *out_len=0;
+         return 0;
       }
    }
    if(!u)
       u=Findurl(NULL,(UBYTE *)url,0);
-   if(!u || Statedocext(u)!=DOCEXT_READY) return -1;
+   if(!u) return -1;
+   st=Statedocext(u);
+   if(st==DOCEXT_FAILED)
+   {  if(slot>=0) lc->scripts[slot].failed=TRUE;
+      copy=(char *)GoAlloc(1,FALSE);
+      if(!copy) return -1;
+      copy[0]='\0';
+      if(out_bytes) *out_bytes=copy;
+      if(out_len) *out_len=0;
+      AwebLog("js","script fetch FAILED src=%s",url);
+      return 0;
+   }
+   if(st!=DOCEXT_READY)
+   {  if(lc)
+      {  Registerscript(lc,url);
+         Startpendingscripts(lc);
+         /* One line per blocking miss — Pollsubres used to spam hundreds. */
+         if(slot<0 || !lc->scripts[slot].started)
+            AwebLog("js","script fetch miss — Assurendocext src=%s",url);
+      }
+      return -1;
+   }
    buf=Peekdocextlen(u,&n);
    if(!buf || n==0) return -1;
+   /* Also stash into the slot so later retries survive Docext reclaim. */
+   if(lc && slot>=0 && !lc->scripts[slot].body)
+   {  UBYTE *stash;
+      stash=(UBYTE *)ALLOCTYPE(UBYTE,n+1,MEMF_PUBLIC);
+      if(stash)
+      {  for(j=0;j<n;j++) stash[j]=buf[j];
+         stash[n]='\0';
+         lc->scripts[slot].body=stash;
+         lc->scripts[slot].bodylen=n;
+      }
+   }
    /* Realm sys_free's this — must be GoAlloc, not ALLOCTYPE. */
    copy=(char *)GoAlloc(n+1,FALSE);
    if(!copy) return -1;
@@ -2009,32 +2132,181 @@ static void Go_install_js_dialogs(void)
 {  GoSetAlertFns(Go_js_alert,Go_js_confirm,NULL);
 }
 
-static void Startpendingscripts(struct Gocopy *lc)
+/* Pull READY Docext bytes into Goscript.body before the Docext is reclaimed. */
+static int Cachescriptbodies(struct Gocopy *lc)
+{  int i;
+   int got;
+   long st;
+   UBYTE *buf;
+   ULONG len;
+   ULONG j;
+   UBYTE *copy;
+
+   if(!lc) return 0;
+   got=0;
+   for(i=0;i<lc->nscripts;i++)
+   {  if(!lc->scripts[i].url || lc->scripts[i].body) continue;
+      if(lc->scripts[i].failed) continue;
+      st=Statedocext(lc->scripts[i].url);
+      if(st==DOCEXT_FAILED)
+      {  lc->scripts[i].failed=TRUE;
+         continue;
+      }
+      if(st!=DOCEXT_READY) continue;
+      buf=Peekdocextlen(lc->scripts[i].url,&len);
+      if(!buf || len==0) continue;
+      copy=(UBYTE *)ALLOCTYPE(UBYTE,len+1,MEMF_PUBLIC);
+      if(!copy) continue;
+      for(j=0;j<len;j++) copy[j]=buf[j];
+      copy[len]='\0';
+      lc->scripts[i].body=copy;
+      lc->scripts[i].bodylen=len;
+      got++;
+      AwebLog("js","script cache READY len=%lu src=%s",
+         (unsigned long)len,
+         lc->scripts[i].src?(char *)lc->scripts[i].src:"?");
+   }
+   return got;
+}
+
+static int Countscriptbodies(struct Gocopy *lc)
+{  int i;
+   int n;
+
+   if(!lc) return 0;
+   n=0;
+   for(i=0;i<lc->nscripts;i++)
+   {  if(lc->scripts[i].body) n++;
+   }
+   return n;
+}
+
+/* Start Assurendocext for uncached scripts; cache any that are READY.
+ * Returns how many bodies were newly copied this call (for GoRetry gating). */
+static int Startpendingscripts(struct Gocopy *lc)
 {  int i;
    void *referer;
-   if(!lc) return;
+   long st;
+   ULONG bytes;
+
+   if(!lc) return 0;
    referer=Docbaseurl(lc);
+   /* One-shot: Docext reclaimed after READY but before we cached — clear
+    * started once so Assurendocext runs again.  Never loop (refetch_tried).
+    * Only for scripts that precede a already-cached sibling (lost early
+    * polyfill); never restart the still-downloading tail (kevlar). */
+   if(lc->js_scripts_started)
+   {  for(i=0;i<lc->nscripts;i++)
+      {  int j;
+         int later_cached;
+
+         if(!lc->scripts[i].url || lc->scripts[i].body
+            || lc->scripts[i].failed || !lc->scripts[i].started
+            || lc->scripts[i].refetch_tried)
+            continue;
+         later_cached=0;
+         for(j=i+1;j<lc->nscripts;j++)
+         {  if(lc->scripts[j].body) later_cached=1;
+         }
+         if(!later_cached) continue;
+         st=Statedocext(lc->scripts[i].url);
+         bytes=Docextbytecount(lc->scripts[i].url);
+         if(st==DOCEXT_READY || bytes>0) continue;
+         if(st==DOCEXT_FAILED)
+         {  lc->scripts[i].failed=TRUE;
+            continue;
+         }
+         lc->scripts[i].started=FALSE;
+         lc->scripts[i].refetch_tried=TRUE;
+         AwebLog("js","script Assurendocext retry-once src=%s",
+            lc->scripts[i].src?(char *)lc->scripts[i].src:"?");
+      }
+   }
    for(i=0;i<lc->nscripts;i++)
-   {  if(lc->scripts[i].started || !lc->scripts[i].url) continue;
+   {  if(lc->scripts[i].body) continue; /* already cached — no re-fetch */
+      if(lc->scripts[i].failed) continue;
+      if(lc->scripts[i].started || !lc->scripts[i].url) continue;
       Assurendocext(lc->scripts[i].url,referer,lc->frame,lc->copy);
       lc->scripts[i].started=TRUE;
       AwebLog("js","script Assurendocext src=%s",
          lc->scripts[i].src?(char *)lc->scripts[i].src:"?");
    }
+   return Cachescriptbodies(lc);
 }
 
 static BOOL Scriptsready(struct Gocopy *lc)
 {  int i;
    long st;
    if(!lc) return TRUE;
+   Cachescriptbodies(lc);
    for(i=0;i<lc->nscripts;i++)
    {  if(!lc->scripts[i].url) continue;
+      if(lc->scripts[i].body) continue; /* cached = ready for eval */
+      if(lc->scripts[i].failed) continue;
       if(!lc->scripts[i].started) return FALSE;
       st=Statedocext(lc->scripts[i].url);
       if(st==DOCEXT_PENDING) return FALSE;
       if(st==DOCEXT_FAILED) lc->scripts[i].failed=TRUE;
    }
    return TRUE;
+}
+
+/* Log which Assurendocext URL is still holding progressive script eval.
+ * Rate-limited to byte-count changes so Pollsubres stays quiet. */
+static void Logscriptwait(struct Gocopy *lc)
+{  int i;
+   long st;
+   ULONG bytes;
+   ULONG block_bytes;
+   const char *block_src;
+   int pending;
+   int ready;
+   int failed;
+
+   if(!lc || !lc->js_script_hold) return;
+   pending=0;
+   ready=0;
+   failed=0;
+   block_bytes=0;
+   block_src=NULL;
+   for(i=0;i<lc->nscripts;i++)
+   {  if(!lc->scripts[i].url) continue;
+      if(lc->scripts[i].body)
+      {  ready++;
+         continue;
+      }
+      if(lc->scripts[i].failed)
+      {  failed++;
+         continue;
+      }
+      st=Statedocext(lc->scripts[i].url);
+      bytes=Docextbytecount(lc->scripts[i].url);
+      if(st==DOCEXT_PENDING || (st!=DOCEXT_READY && st!=DOCEXT_FAILED))
+      {  pending++;
+         if(!block_src)
+         {  block_src=lc->scripts[i].src?(char *)lc->scripts[i].src:"?";
+            block_bytes=bytes;
+         }
+      }
+      else if(st==DOCEXT_READY) ready++;
+      else
+      {  failed++;
+         lc->scripts[i].failed=TRUE;
+      }
+   }
+   if(pending==0)
+   {  if(lc->js_hold_log_bytes!=0 || ready>0)
+         AwebLog("js","script hold clear ready=%d failed=%d n=%d",
+            ready,failed,lc->nscripts);
+      lc->js_hold_log_bytes=0;
+      return;
+   }
+   if(block_bytes==lc->js_hold_log_bytes && lc->js_hold_log_bytes!=0)
+      return;
+   lc->js_hold_log_bytes=block_bytes;
+   AwebLog("js","script hold pending=%d ready=%d failed=%d bytes=%lu src=%s",
+      pending,ready,failed,(unsigned long)block_bytes,
+      block_src?block_src:"?");
 }
 
 static void Registerscript(struct Gocopy *lc,const char *src)
@@ -2056,8 +2328,11 @@ static void Registerscript(struct Gocopy *lc,const char *src)
    slot->src=Dupstr((UBYTE *)src,-1);
    if(!slot->src) return;
    slot->url=url;
+   slot->body=NULL;
+   slot->bodylen=0;
    slot->started=FALSE;
    slot->failed=FALSE;
+   slot->refetch_tried=FALSE;
    lc->nscripts++;
    AwebLog("js","script register n=%d src=%s",lc->nscripts,src);
 }
@@ -2480,14 +2755,16 @@ static void Publishsize(struct Gocopy *lc,LONG viewport_w,LONG viewport_h)
    ch=GoContentHeight(lc->ldoc);
    if(cw<viewport_w) cw=viewport_w;
    if(ch<viewport_h) ch=viewport_h;
-   /* Widen/tall for any paint item that extends past the root box —
-    * opening the burger menu can grow paint before root metrics settle. */
+   /* Height only: burger collapse can extend paint before root->h settles.
+    * Do not widen from paint items — Acid3 abspos / clipped ink still report
+    * full it->x+it->w, so every Jsrelayoutpaint opened a horizontal scroller
+    * (doc~651 vs view 614) and Scrollframe jumped left=37 then snapped back. */
    for(i=0;i<lc->paint.n;i++)
    {  GoItem *it=&lc->paint.items[i];
-      LONG r,b;
-      r=it->x+it->w;
+      LONG b;
       b=it->y+it->h;
-      if(r>cw) cw=r;
+      if((it->flags&GOIF_CLIPPED)!=0)
+         b=it->clip_y+it->clip_h;
       if(b>ch) ch=b;
    }
    lc->cdv.aow=cw;
@@ -2564,10 +2841,10 @@ static BOOL Relayoutkeepdoc(struct Gocopy *lc,LONG width,LONG height)
       Freepaint(lc);
       lc->paint=newport;
       lastn=lc->paint.n;
-      lc->layout_w=width;
-      lc->layout_h=height;
+   lc->layout_w=width;
+   lc->layout_h=height;
       Publishsize(lc,width,height);
-      lc->ready=TRUE;
+   lc->ready=TRUE;
       Syncimgs(lc);
       sizechg=Syncimgsizes(lc);
       if(Syncforms(lc)) sizechg=TRUE;
@@ -2661,10 +2938,15 @@ static BOOL Tryrunheldscripts(struct Gocopy *lc,LONG width,LONG height)
    BOOL dirty;
    LONG h;
    const char *why;
+   BOOL still;
+   int got;
 
    if(!lc || !lc->js_script_hold || !lc->ldoc) return FALSE;
-   Startpendingscripts(lc);
-   if(!Scriptsready(lc)) return FALSE;
+   njs=0;
+   /* Startpendingscripts both Assures and caches; its return is the only
+    * reliable "new bodies" signal — a follow-up Cachescriptbodies is always 0. */
+   got=Startpendingscripts(lc);
+   Logscriptwait(lc);
    GoSetResourceFetch(Go_net_script_fetch,lc);
    Go_install_js_dialogs();
    {  UBYTE *pageurl=Docbasename(lc);
@@ -2672,18 +2954,54 @@ static BOOL Tryrunheldscripts(struct Gocopy *lc,LONG width,LONG height)
          GoSetDocumentUrl(lc->ldoc,(const char *)pageurl);
    }
    Qjsdebug_sync((struct Awindow *)lc->win);
-   njs=GoRunScripts(lc->ldoc);
-   lc->js_script_hold=FALSE;
-   if(njs==GORUNSCRIPTS_NOENGINE)
-   {  why=qjs_realm_last_error();
-      if(!why || !why[0]) why="unavailable";
-      AwebLog("js","GoRunScripts (held): %s",why);
+   /* Progressive: first call creates the realm and runs a ready prefix;
+    * later polls re-walk via GoRetryPendingScripts (NF_SCRIPT_EXECUTED).
+    * While Assurendocext has nothing new, skip the DOM walk — a YouTube
+    * re-walk every Paintgo/scroll while kevlar downloads freezes input. */
+   if(!lc->js_scripts_started)
+   {  njs=GoRunScripts(lc->ldoc);
+      lc->js_scripts_started=TRUE;
+      lc->js_cached_seen=Countscriptbodies(lc);
+      if(njs==GORUNSCRIPTS_NOENGINE)
+      {  why=qjs_realm_last_error();
+         if(!why || !why[0]) why="unavailable";
+         AwebLog("js","GoRunScripts (held): %s",why);
+         lc->js_script_hold=FALSE;
+         return FALSE;
+      }
+      if(httpdebug)
+         AwebLog("js","GoRunScripts (held progressive) evaluated %ld",njs);
+   }
+   else if(got<=0 && Countscriptbodies(lc)<=lc->js_cached_seen
+           && !GoJsScriptsSlicePaused(lc->ldoc)
+           && !Scriptsready(lc))
+   {  /* Blocking miss still in flight — wait for READY/cache. */
       return FALSE;
    }
-   if(njs!=0)
+   else
+   {  njs=GoRetryPendingScripts(lc->ldoc);
+      lc->js_cached_seen=Countscriptbodies(lc);
+      if(njs>0 && httpdebug)
+         AwebLog("js","GoRetryPendingScripts (held) ran=%ld slice=%d",
+            njs,GoJsScriptsSlicePaused(lc->ldoc)?1:0);
+   }
+   if(njs>0)
       lc->js_scripts_ran=TRUE;
-   if(httpdebug)
-      AwebLog("js","GoRunScripts (held) evaluated %ld script(s)",njs);
+   still=BOOLVAL(!Scriptsready(lc) || GoJsHasPendingScripts(lc->ldoc));
+   if(still)
+   {  /* Continue a slice-paused walk on the JS timer so Paintgo/scroll
+       * are not glued to multi-script eval.  A plain blocking miss must
+       * stop the timer — READY/EOF wakes Pollsubres (no 50ms busy-wait). */
+      if(GoJsScriptsSlicePaused(lc->ldoc) || GoJsHasTimers(lc->ldoc))
+         Armjstimer(lc);
+      else
+         Stopjstimer(lc);
+      return FALSE;
+   }
+   lc->js_script_hold=FALSE;
+   lc->js_hold_log_bytes=0;
+   AwebLog("js","script hold released; scripts_ran=%d",
+      lc->js_scripts_ran?1:0);
    if(lc->js_scripts_ran && !lc->js_load_fired)
    {  h=height>0?height:lc->layout_h;
       if(h<64) h=480;
@@ -2715,14 +3033,35 @@ static BOOL Pollsubres(struct Gocopy *lc,LONG width,LONG height)
     * Clear dirty first; ApplyreadyCss re-sets it when more sheets remain. */
    lc->subres_dirty=FALSE;
    h=height>0?height:480;
-   /* Advance the one-at-a-time CSS pipe before applying ready bytes. */
+   /* Advance the one-at-a-time CSS pipe before applying ready bytes.
+    * While js_script_hold, Tryrunheldscripts owns Startpendingscripts so its
+    * newly-cached count is not discarded before the GoRetry gate. */
    Startpendingcss(lc);
-   Startpendingscripts(lc);
+   if(!lc->js_script_hold)
+      Startpendingscripts(lc);
    jschg=FALSE;
-   if(lc->js_script_hold && !Scriptsready(lc))
-      lc->subres_dirty=TRUE;
-   else if(Tryrunheldscripts(lc,width,h))
-      jschg=TRUE;
+   if(lc->js_script_hold)
+   {  if(Tryrunheldscripts(lc,width,h))
+         jschg=TRUE;
+      if(lc->js_script_hold)
+         lc->subres_dirty=TRUE;
+   }
+   /* detect.js (and other appendChild scripts) after Assurendocext READY.
+    * While js_script_hold, Tryrunheldscripts owns the document-order walk —
+    * do not double-retry here on every Pollsubres (scroll lockup). */
+   if(lc->ldoc && GoJsHasPendingScripts(lc->ldoc) && !lc->js_script_hold)
+   {  LONG pr;
+      GoSetResourceFetch(Go_net_script_fetch,lc);
+      pr=GoRetryPendingScripts(lc->ldoc);
+      if(pr>0)
+      {  jschg=TRUE;
+         AwebLog("js","Pollsubres pending scripts ran=%ld",pr);
+         if(GoJsHasTimers(lc->ldoc) || GoJsHasPendingScripts(lc->ldoc))
+            Armjstimer(lc);
+      }
+      else
+         lc->subres_dirty=TRUE;
+   }
    csschg=ApplyreadyCss(lc);
    imgchg=Syncimgsizes(lc);
    changed=csschg || imgchg || jschg;
@@ -2786,6 +3125,11 @@ static BOOL Rebuild(struct Gocopy *lc,LONG width,LONG height)
 
    at_eof=BOOLVAL(lc->eof || Gosourceeof(lc->sdriver));
 
+   /* Stash any READY script Docexts before GoParse allocates a ~1MB tree
+    * and memory pressure drops the polyfill buffers. */
+   if(lc->nscripts>0)
+      Cachescriptbodies(lc);
+
    /* Install ttengine metrics before layout so wrapping matches glyphs. */
    if(win) Gcinitfonts(win);
 
@@ -2813,7 +3157,11 @@ static BOOL Rebuild(struct Gocopy *lc,LONG width,LONG height)
          Syncscripts(lc,newdoc);
          /* Streaming replace: do not FireLoad on a doc that never ran JS. */
          lc->js_scripts_ran=FALSE;
+         lc->js_scripts_started=FALSE;
          lc->js_load_fired=FALSE;
+         lc->js_script_hold=FALSE;
+         lc->js_hold_log_bytes=0;
+         lc->js_cached_seen=0;
       }
       else
       {  /* Control / Debug JavaScript → QuickJS script-boundary debugger. */
@@ -2823,60 +3171,55 @@ static BOOL Rebuild(struct Gocopy *lc,LONG width,LONG height)
             if(pageurl && pageurl[0])
                GoSetDocumentUrl(newdoc,(const char *)pageurl);
          }
-         /* Kick Assurendocext for <script src=> before eval. */
+         /* Kick Assurendocext, then eval a ready prefix (parser-blocking
+          * stop).  Large later scripts (YouTube kevlar) stay pending. */
          Syncscripts(lc,newdoc);
-         if(!Scriptsready(lc))
-         {  /* Keep subres_dirty so Layoutgo/Rendergo re-enter Pollsubres
-             * after script DOCEXT EOFs.  DrainreadyCss clears dirty on CSS
-             * RELEASE — Layoutgo re-arms it when js_script_hold is set. */
-            lc->js_script_hold=TRUE;
-            lc->subres_dirty=TRUE;
+         GoSetResourceFetch(Go_net_script_fetch,lc);
+         Go_install_js_dialogs();
+         njs=GoRunScripts(newdoc);
+         lc->js_scripts_started=TRUE;
+         if(njs==GORUNSCRIPTS_NOENGINE)
+         {  const char *why=qjs_realm_last_error();
+            if(!why || !why[0]) why="QuickJS unavailable";
+            AwebLog("js","GoRunScripts: %s",why);
+            if(!qjs_warned)
+            {  qjs_warned=TRUE;
+               Syncrequest("AWebGo QuickJS",
+                  "JavaScript engine is set to QuickJS, but the "
+                  "engine did not start.\n\n"
+                  "Check LIBS:quickjs.library (nea-quickjs VBCC build).",
+                  "_Ok",0);
+            }
             lc->js_scripts_ran=FALSE;
             lc->js_load_fired=FALSE;
-            if(httpdebug)
-               AwebLog("js","GoRunScripts deferred for %d external script(s)",
-                  lc->nscripts);
+            lc->js_script_hold=FALSE;
          }
          else
-         {  GoSetResourceFetch(Go_net_script_fetch,lc);
-            Go_install_js_dialogs();
-            njs=GoRunScripts(newdoc);
-            if(njs>0)
+         {  if(njs>0)
             {  if(httpdebug)
                   AwebLog("js","GoRunScripts evaluated %ld script(s)",njs);
                lc->js_scripts_ran=TRUE;
-               lc->js_load_fired=FALSE;
             }
-            else if(njs==GORUNSCRIPTS_NOENGINE)
-            {  const char *why=qjs_realm_last_error();
-               if(!why || !why[0]) why="QuickJS unavailable";
-               AwebLog("js","GoRunScripts: %s",why);
-               if(!qjs_warned)
-               {  qjs_warned=TRUE;
-                  Syncrequest("AWebGo QuickJS",
-                     "JavaScript engine is set to QuickJS, but the "
-                     "engine did not start.\n\n"
-                     "Check LIBS:quickjs.library (nea-quickjs VBCC build).",
-                     "_Ok",0);
-               }
-               lc->js_scripts_ran=FALSE;
-               lc->js_load_fired=FALSE;
-            }
-            else if(njs==0)
-            {  /* Complete page with no scripts — do not arm onload/timers. */
-               if(httpdebug)
-                  AwebLog("js","GoRunScripts: no scripts at EOF (len=%ld)",len);
-               lc->js_scripts_ran=FALSE;
-               lc->js_load_fired=FALSE;
-            }
+            else if(njs==0 && httpdebug && Scriptsready(lc)
+               && !GoJsHasPendingScripts(newdoc))
+               AwebLog("js","GoRunScripts: no scripts at EOF (len=%ld)",len);
             else if(njs<0 && httpdebug)
                AwebLog("js","GoRunScripts: script error");
-            /* njs<0 (eval error) but engine ran: still allow onload. */
-            if(njs<0 && njs!=GORUNSCRIPTS_NOENGINE)
-            {  lc->js_scripts_ran=TRUE;
-               lc->js_load_fired=FALSE;
+            if(njs<0)
+               lc->js_scripts_ran=TRUE;
+            lc->js_load_fired=FALSE;
+            if(!Scriptsready(lc) || GoJsHasPendingScripts(newdoc))
+            {  /* Keep subres_dirty so Pollsubres retries after DOCEXT EOF. */
+               lc->js_script_hold=TRUE;
+               lc->subres_dirty=TRUE;
+               lc->js_hold_log_bytes=0;
+               Logscriptwait(lc);
+               if(httpdebug)
+                  AwebLog("js","GoRunScripts progressive hold n=%d ran=%ld",
+                     lc->nscripts,njs);
             }
-            lc->js_script_hold=FALSE;
+            else
+               lc->js_script_hold=FALSE;
          }
       }
    }
@@ -2965,8 +3308,9 @@ static BOOL Rebuild(struct Gocopy *lc,LONG width,LONG height)
     * QuickJS: body onload starts Acid3's update() loop; arm the setTimeout
     * pump so score / DOM mutations reach the screen.
     */
+   /* Do not FireLoad while Assurendocext scripts are still in flight. */
    if(prefs.browser.dojs==DOJS_QUICKJS && lc->ldoc
-      && lc->js_scripts_ran && !lc->js_load_fired)
+      && lc->js_scripts_ran && !lc->js_load_fired && !lc->js_script_hold)
    {  LONG fired;
       BOOL dirty;
 
@@ -3169,7 +3513,7 @@ static void Drawtext(struct Gocopy *lc,struct RastPort *rp,struct ColorMap *cm,
    slot=Lcfontfor(it->font_size,it->font_weight,it->font_style,it->font_family);
    pen=Cachepen(lc,cm,it->color);
    SetAPen(rp,(ULONG)pen);
-   SetDrMd(rp,JAM1);
+      SetDrMd(rp,JAM1);
 
    if(it->decoration&0x01) soft|=AWEB_TT_SOFT_UNDERLINED;
    if(it->decoration&0x04) soft|=AWEB_TT_SOFT_OVERSTRIKED;
@@ -3178,10 +3522,17 @@ static void Drawtext(struct Gocopy *lc,struct RastPort *rp,struct ColorMap *cm,
    {  /* Fallback: diskfont Text() is Latin-1.  Feeding it UTF-8 turns each
        * lead byte into a .notdef box (Register: —, →, ’).  Draw only ASCII.
        * SoftStyle must still underline/strike — TT SoftStyle is unavailable
-       * here, and geometry-only space advances never reach this path. */
+       * here, and geometry-only space advances never reach this path.
+       * Must ClearRastPort + SetFont first: a failed TT_SetFont leaves the
+       * window RP claiming a TT face; graphics Text() through that state
+       * paints garbage glyphs for every character. */
       UBYTE ascii[256];
       ULONG n,i,o;
       UBYTE softbits;
+      struct TextFont *df;
+      TTEngineClearRastPort(rp);
+      df=Goformdiskfont(it->font_size>0?it->font_size:8);
+      if(df) SetFont(rp,df);
       n=it->tlen;
       if(n>sizeof(ascii)) n=(ULONG)sizeof(ascii);
       o=0;
@@ -3284,10 +3635,27 @@ static void Drawreplaced(struct Gocopy *lc,struct Coords *coo,struct RastPort *r
    struct ColorMap *cm,LONG ox,LONG oy,const GoItem *it)
 {  struct Goimg *slot;
    struct Gofield *fld;
+   const GoCtx2DFns *cfns;
+   GoCtx2D *ctx2d;
+   LONG sx,sy;
 
    /* Invisible hit target for Bootstrap burger (see paint_collapse_hit). */
    if(it->href && STRIEQUAL((UBYTE *)it->href,"awebgo:collapse"))
       return;
+
+   /* Canvas 2D ExprSurface when this node owns a live context. */
+   cfns=GoGetCtx2DFns();
+   ctx2d=NULL;
+   if(cfns && cfns->find_by_node && it->node_id)
+      ctx2d=cfns->find_by_node(it->node_id);
+   if(ctx2d && cfns->blit && rp)
+   {  sx=ox+it->x;
+      sy=oy+it->y;
+      if(rp->BitMap && cfns->set_friend)
+         cfns->set_friend(rp->BitMap);
+      if(cfns->blit(ctx2d,rp,sx,sy,it->w,it->h))
+         return;
+   }
 
    /* Real form gadgets from form.c / input.c / button.c. */
    fld=Findfield(lc,it->node_id);
@@ -3354,7 +3722,7 @@ static void Drawreplaced(struct Gocopy *lc,struct Coords *coo,struct RastPort *r
       Asetattrs(slot->copy,
          AOCPY_Width,dw,
          AOCPY_Height,dh,
-         TAG_END);
+      TAG_END);
       drv=(struct Copydriver *)Agetattr(slot->copy,AOCPY_Driver);
       if(drv)
       {  Asetattrs((void *)drv,
@@ -3371,8 +3739,9 @@ static void Drawreplaced(struct Gocopy *lc,struct Coords *coo,struct RastPort *r
       return;
    }
 
-   /* Placeholder when no COPY / form field yet. */
-   if(it->w>2 && it->h>2)
+   /* Placeholder when no COPY / form field yet.  Form faces already have
+    * paint_own_ink bg/border — do not flood grey over them (Google Search). */
+   if(it->w>2 && it->h>2 && !(it->flags&GOIF_FORMFACE))
    {  Fillrect(lc,rp,cm,ox,oy,it->x,it->y,it->w,it->h,0xFFDDDDDDUL);
       Fillrect(lc,rp,cm,ox,oy,it->x,it->y,it->w,1,0xFF888888UL);
       Fillrect(lc,rp,cm,ox,oy,it->x,it->y+it->h-1,it->w,1,0xFF888888UL);
@@ -3403,6 +3772,9 @@ static void Paintgo(struct Gocopy *lc,struct RastPort *rp,struct Coords *coo,
    BOOL did_sticky;
    BOOL soft_paint;
    BOOL damage_soft;
+   BOOL sticky_band;
+   LONG sticky_band_miny;
+   LONG sticky_band_maxy;
    ULONG clipkey;
 
    t0s=0;
@@ -3417,6 +3789,9 @@ static void Paintgo(struct Gocopy *lc,struct RastPort *rp,struct Coords *coo,
    did_sticky=FALSE;
    soft_paint=FALSE;
    damage_soft=FALSE;
+   sticky_band=FALSE;
+   sticky_band_miny=0;
+   sticky_band_maxy=-1;
    clipkey=0;
 
    if(!lc->ready) return;
@@ -3425,21 +3800,33 @@ static void Paintgo(struct Gocopy *lc,struct RastPort *rp,struct Coords *coo,
    if(win && win->WScreen) cm=win->WScreen->ViewPort.ColorMap;
    flags=amr?amr->flags:AMRF_CLEAR;
 
-   /* Sticky: patch Y in the existing paint list (no full rebuild). */
+   /* Sticky: patch Y in the existing paint list (no full rebuild).
+    * ScrollRaster dragged sticky pixels with the content; only the pin
+    * bands (old+new) need erase+repaint — full CLEAR was wasted work. */
    if(lc->cdv.cframe)
       Agetattrs(lc->cdv.cframe,AOFRM_Toppos,&scroll_y,TAG_END);
    if(lc->ldoc && scroll_y!=lc->paint_scroll)
    {  if(GoDocHasSticky(lc->ldoc))
       {  ULONG trs,trm;
+         BOOL sticky_moved;
+         LONG sticky_dmin,sticky_dmax;
 
          if(httpdebug) GoProfStamp(&trs,&trm);
          else { trs=0; trm=0; }
-         if(GoPatchStickyPaint(lc->ldoc,scroll_y,&lc->paint))
+         sticky_moved=FALSE;
+         sticky_dmin=0;
+         sticky_dmax=-1;
+         if(GoPatchStickyPaint(lc->ldoc,scroll_y,&lc->paint,
+               &sticky_moved,&sticky_dmin,&sticky_dmax))
          {  lc->paint_scroll=scroll_y;
-            /* ScrollRaster moved sticky pixels with the blit — must
-             * erase and repaint the whole viewport at the new pins. */
-            flags|=AMRF_CLEAR;
             did_sticky=TRUE;
+            if(sticky_moved && sticky_dmax>=sticky_dmin)
+            {  /* Keep CLEARBG strip intact; sticky is a second band pass. */
+               flags&=~(USHORT)AMRF_CLEAR;
+               sticky_band=TRUE;
+               sticky_band_miny=sticky_dmin+oy;
+               sticky_band_maxy=sticky_dmax+oy;
+            }
          }
          else
          {  /* No pin groups yet — rebuild once at this scroll. */
@@ -3595,6 +3982,65 @@ static void Paintgo(struct Gocopy *lc,struct RastPort *rp,struct Coords *coo,
       }
    }
    if(clipkey) Unclipto(clipkey);
+
+   /* Sticky pin band: erase+repaint only where ScrollRaster dragged the
+    * sticky ink.  Kept separate from the CLEARBG strip so a top header and
+    * a bottom expose strip do not merge into a full-viewport clear. */
+   if(sticky_band && sticky_band_maxy>=sticky_band_miny)
+   {  LONG bminx,bminy,bmaxx,bmaxy;
+      ULONG bclip;
+
+      bminx=coo?coo->minx:ox;
+      bmaxx=coo?coo->maxx:ox+(lc->layout_w>0?lc->layout_w:640)-1;
+      bminy=sticky_band_miny;
+      bmaxy=sticky_band_maxy;
+      if(bminy<(coo?coo->miny:oy)) bminy=coo?coo->miny:oy;
+      if(bmaxy>(coo?coo->maxy:oy+(lc->layout_h>0?lc->layout_h:480)-1))
+         bmaxy=coo?coo->maxy:oy+(lc->layout_h>0?lc->layout_h:480)-1;
+      if(bminx<=bmaxx && bminy<=bmaxy)
+      {  clearbg=lc->ldoc?GoDocumentBgcolor(lc->ldoc):0xFFFFFFFFUL;
+         {  LONG pen=Cachepen(lc,cm,clearbg);
+            SetAPen(rp,(ULONG)pen);
+            SetDrMd(rp,JAM1);
+            RectFill(rp,(WORD)bminx,(WORD)bminy,(WORD)bmaxx,(WORD)bmaxy);
+         }
+         bclip=Clipto(rp,(short)bminx,(short)bminy,(short)bmaxx,(short)bmaxy);
+   for(i=0;i<lc->paint.n;i++)
+   {  GoItem *li=&lc->paint.items[i];
+            LONG sx=ox+li->x;
+            LONG sy=oy+li->y;
+            BOOL clipped=(li->flags&GOIF_CLIPPED)!=0;
+
+            if(sy+li->h-1<bminy || sy>bmaxy) continue;
+            if(sx+li->w-1<bminx || sx>bmaxx) continue;
+            if((li->flags&GOIF_DOC_BG) && li->kind==GO_DI_RECT) continue;
+            drawn++;
+            switch(li->kind)
+            {  case GO_DI_RECT:
+                  nrect++;
+                  Fillrectclip(lc,rp,cm,ox,oy,li->x,li->y,li->w,li->h,li->color,
+                     li->clip_x,li->clip_y,li->clip_w,li->clip_h,clipped,
+                     bminx,bminy,bmaxx,bmaxy,TRUE);
+                  break;
+               case GO_DI_BORDER:
+                  nborder++;
+                  Drawborder(lc,rp,cm,ox,oy,li,
+                     bminx,bminy,bmaxx,bmaxy,TRUE);
+                  break;
+               case GO_DI_TEXT:
+               case GO_DI_MARKER:
+                  ntext++;
+                  Drawtext(lc,rp,cm,ox,oy,li);
+                  break;
+               case GO_DI_REPLACED:
+                  nrepl++;
+                  Drawreplaced(lc,coo,rp,cm,ox,oy,li);
+                  break;
+            }
+         }
+         if(bclip) Unclipto(bclip);
+      }
+   }
    /* Style pens stay Obtained until Freedoc — do not ReleasePen here. */
 
    /* Drop TT RenderEnv from shared window/clip RastPorts before return. */
@@ -3672,8 +4118,8 @@ static long Layoutgo(struct Gocopy *lc,struct Amlayout *aml)
           * still FALSE so ApplyreadyCss no-ops; Tryrunheldscripts still runs. */
          if(lc->js_script_hold || (lc->subres_dirty && lc->allow_css_apply))
             Pollsubres(lc,w,h>0?h:lc->layout_h);
-      }
-      else
+   }
+   else
       {  Relayoutkeepdoc(lc,w,h>0?h:lc->layout_h);
          if(lc->nimgs>0) lc->subres_dirty=TRUE;
          /* DrainreadyCss cleared subres_dirty; re-arm for held scripts. */
@@ -4095,6 +4541,10 @@ static long Setgo(struct Gocopy *lc,struct Amset *ams)
              * While in_subres, only mark dirty — Startimgcopy mid-layout
              * must not poke the frame (nested Updatecopy killed OS3). */
             lc->subres_dirty=TRUE;
+            /* Script Docext EOF also lands here via Extref — stash bodies
+             * before HTML Rebuild / memory pressure drops the Docext. */
+            if(lc->nscripts>0)
+               Cachescriptbodies(lc);
             if(lc->in_subres)
                break;
             /* CSS Extref EOF lands here — free the serial pipe for the next

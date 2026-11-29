@@ -70,6 +70,7 @@ extern BOOL Installimgsource(void);
 extern BOOL Installmtimgsource(void);
 extern BOOL Mtimgsourceavailable(void);
 extern BOOL Mtimgsourcehandles(UBYTE *mime);
+extern void Mtimgpulseanimations(void);
 extern BOOL Installimgcopy(void);
 extern BOOL Installpopup(void);
 extern void Closeopenpopups(void);
@@ -401,6 +402,7 @@ extern long Clippaste(UBYTE *buf,long length);
 
 extern BOOL Initcookie(void);
 extern void Freecookie(void);
+extern void Persistcookies(void);
 
    /* Store info from Set-Cookie: line. originator is URL, cookiespec is */
    /* data after Set-Cookie: */

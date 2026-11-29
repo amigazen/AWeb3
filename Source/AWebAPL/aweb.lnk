@@ -10,7 +10,7 @@ FROM     lib:c.o aweb.o aweblog.o locale.o memory.o version.o boopsi.o support.o
          tcp.o tcperr.o nameserv.o author.o
          awebtcp.o awebamitcp.o amissl.o
          sourcedriver.o docsource.o imgsource.o mtimgsource.o extprog.o saveas.o soundsource.o
-         docext.o css.o ttengine.o bulletfont.o awebutf8.o gosource.o gocopy.o qjsdebug.o wasmrun.o wasmjs.o
+         docext.o css.o ttengine.o bulletfont.o awebutf8.o gosource.o gocopy.o goctx2d.o gogamepad.o qjsdebug.o wasmrun.o wasmjs.o
          copydriver.o document.o docjs.o xhrjs.o jsonparse.o imgcopy.o soundcopy.o
          parse.o markdown.o html.o body.o frameset.o link.o map.o area.o form.o
          element.o break.o text.o ruler.o bullet.o table.o name.o
@@ -18,9 +18,9 @@ FROM     lib:c.o aweb.o aweblog.o locale.o memory.o version.o boopsi.o support.o
          hidden.o filefield.o
          /Go/util.o /Go/memory.o /Go/atom.o /Go/tags.o /Go/entities.o
          /Go/dom.o /Go/traversal.o /Go/range.o
-         /Go/qjs_tramp.o /Go/qjs_trampasm.o /Go/qjs_wrap.o /Go/qjs_bind_node.o /Go/qjs_bind_range.o /Go/qjs_bind_traversal.o /Go/qjs_realm.o
+         /Go/qjs_tramp.o /Go/qjs_trampasm.o /Go/qjs_wrap.o /Go/qjs_bind_node.o /Go/qjs_bom.o /Go/qjs_bom_jsdata.o /Go/qjs_bind_range.o /Go/qjs_bind_traversal.o /Go/qjs_realm.o
          /Go/enghtml.o /Go/engcss.o /Go/csscache.o /Go/style.o /Go/box.o
-         /Go/layout.o /Go/paint.o /Go/emoji.o /Go/raster.o /Go/font.o /Go/goapi.o /Go/go_acid3_res.o
+         /Go/layout.o /Go/paint.o /Go/emoji.o /Go/raster.o /Go/font.o /Go/goapi.o /Go/go_ctx2d.o /Go/go_gamepad.o /Go/go_acid3_res.o
 
 TO       AWeb
 

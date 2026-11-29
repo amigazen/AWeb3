@@ -282,7 +282,9 @@ static void Setscrollers(struct Frame *fr,BOOL moved)
          TAG_END);
    }
    else
-   {  if(fr->vscroll && (fr->flags&FRMF_VSCROLL))
+   {  /* Nested scrollers: AOSCR_Update only when top moved or size changed;
+       * scroller itself skips bevel redraw when pos/body stay the same. */
+      if(fr->vscroll && (fr->flags&FRMF_VSCROLL))
       {  Asetattrs(fr->vscroll,
             AOSCR_Total,total,
             AOSCR_Visible,visible,

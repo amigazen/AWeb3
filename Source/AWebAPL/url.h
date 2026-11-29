@@ -339,6 +339,8 @@ extern long Auspecial(void *url,ULONG type);
 extern UBYTE *Peekdocext(void *url);
 /* Like Peekdocext, but also returns the usable byte length (no strlen). */
 extern UBYTE *Peekdocextlen(void *url,ULONG *out_len);
+/* Bytes buffered so far (including mid-download); 0 if no Docext yet. */
+extern ULONG Docextbytecount(void *url);
 /* Statedocext() results */
 #define DOCEXT_PENDING 0
 #define DOCEXT_READY   1

@@ -1533,8 +1533,11 @@ void TTEngineClearRastPort(struct RastPort *rp)
    }
    if(IsTTEngineFontActive(rp))
    {
+      /* Do NOT clear tte_utf8_byte_strings here.  Lcbind clears the measure
+       * RP before every window bind; wiping the process-global UTF-8 flag
+       * left TTEngineText treating UTF-8 page bytes as Latin-1 (garbage
+       * glyphs) whenever BindFont then failed or raced SoftStyle. */
       TT_DoneRastPort(rp);
-      tte_utf8_byte_strings=FALSE;
       tte_last_style_flags=0;
    }
 }

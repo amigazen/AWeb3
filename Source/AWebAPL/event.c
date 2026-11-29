@@ -1135,6 +1135,8 @@ void Processwindow(void)
                if(win==activewindow)
                {  Updatescreentitle(win);
                }
+               /* Multi-frame pictures (GIF): one shared Pulse per tick. */
+               Mtimgpulseanimations();
                break;
             case IDCMP_ACTIVEWINDOW:
                Setactiveport(win->portname);

@@ -633,6 +633,25 @@ UBYTE *Peekdocextlen(void *url,ULONG *out_len)
    return NULL;
 }
 
+/* Mid-download progress for js_script_hold logs (Peekdocextlen needs EOF). */
+ULONG Docextbytecount(void *url)
+{  struct Docext *dox;
+   void *furl;
+   void *durl;
+
+   if(!url) return 0;
+   furl=(void *)Agetattr(url,AOURL_Finalurlptr);
+   for(dox=docexts.first;dox->next;dox=dox->next)
+   {  durl=(void *)Agetattr(dox->url,AOURL_Finalurlptr);
+      if(durl==furl)
+      {  if(dox->buf.buffer && dox->buf.length>0)
+            return (ULONG)dox->buf.length;
+         return 0;
+      }
+   }
+   return 0;
+}
+
 /* Where a DOCEXT fetch stands, for callers that hold back drawing until their
  * stylesheets settle.  A fetch that ended without usable data (error, empty
  * body, 304 with nothing cached) counts as failed: the RETRY it leaves

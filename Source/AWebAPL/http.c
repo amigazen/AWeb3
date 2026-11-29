@@ -5477,8 +5477,12 @@ static void Httpresponse(struct Httpinfo *hi,BOOL readfirst)
    if(!readfirst || Readresponse(hi))
    {  Nextline(hi);
       hi->flags|=HTTPIF_HEADERS;
-      if(Readheaders(hi))
-      {  debug_printf("DEBUG: Readheaders returned TRUE, processing response\n");
+      {  BOOL hdr_ok;
+         hdr_ok=Readheaders(hi);
+         /* One AWCK rewrite after all Set-Cookie lines on this response. */
+         Persistcookies();
+         if(hdr_ok)
+         {  debug_printf("DEBUG: Readheaders returned TRUE, processing response\n");
          debug_printf("DEBUG: movedto=%lu, movedtourl=%p\n", hi->movedto, hi->movedtourl);
          /* 304 has no response body. The cache layer will supply the entity body.
           * Do not enter Readdata() because it can block/recv on a keep-alive socket
@@ -5584,6 +5588,7 @@ static void Httpresponse(struct Httpinfo *hi,BOOL readfirst)
       {  debug_printf("DEBUG: Readheaders failed (eof, incomplete line, or I/O error)\n");
          Updatetaskattrs(AOURL_Error,TRUE,TAG_END);
       }
+      } /* hdr_ok block */
    }
    else
    {  Readdata(hi);
